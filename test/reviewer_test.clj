@@ -2,6 +2,7 @@
   (:require [clojure.data.json :as json]
             [clojure.test :refer [deftest is run-tests successful?]]
             [config-test]
+            [web-test]
             [reviewer :as reviewer]))
 
 (deftest comment-spacing
@@ -110,6 +111,6 @@
         (is (not (re-find #"secret" (str err))))))))
 
 (defn -main []
-  (when-not (successful? (run-tests 'reviewer-test 'config-test))
+  (when-not (successful? (run-tests 'reviewer-test 'config-test 'web-test))
     (System/exit 1)))
 (ns reviewer-test)

@@ -1,0 +1,5 @@
+{:workdir "./data/workdir"
+ :storage {:path "./data/rocksdb"}
+ :analysis {:sast {:enabled false}
+            :dast {:enabled false}}
+ :review {:max-suggestions 5}}

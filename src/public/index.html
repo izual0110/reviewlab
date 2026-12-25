@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pull request · Reviewlab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="#pr" aria-label="Reviewlab — Pull request">
+        <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="11" fill="#08766a"/>
+          <path d="M7 13 18 7l11 6-11 6z" fill="#83efd1"/>
+          <path d="m8 19 10 5.5L28 19m-20 5 10 5.5L28 24" stroke="white" stroke-width="2.4" stroke-linejoin="round" fill="none"/>
+        </svg>Reviewlab
+      </a>
+      <nav aria-label="Main navigation">
+        <a href="#pr" aria-current="page">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 8v8m12 0V9q0-4-4-4h-2m3-3-3 3 3 3"/></svg>Pull request
+        </a>
+        <a href="#settings">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>Settings
+        </a>
+      </nav>
+      <span class="local">Local mode</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>Enable JavaScript to use Reviewlab.</noscript>
+    <section id="pr" aria-labelledby="pr-title">
+      <h1 id="pr-title" tabindex="-1">Pull request</h1>
+      <p>See which files changed and how many lines were added or removed.</p>
+      <form id="lookup" class="card search">
+        <label for="url">Pull request URL</label>
+        <div class="row">
+          <div class="field">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 14 4-4m-5 1-2 2a4 4 0 0 0 6 6l3-3a4 4 0 0 0 0-6m-1 3 2-2a4 4 0 0 0-6-6L8 8a4 4 0 0 0 0 6"/></svg>
+            <input id="url" type="url" required placeholder="https://github.com/owner/repo/pull/123" spellcheck="false" autocapitalize="none" aria-describedby="pr-error">
+          </div>
+          <button>Show files <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
+        </div>
+        <p class="error" id="pr-error" role="alert"></p>
+      </form>
+      <div class="card results">
+        <div class="summary">
+          <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7V5q0-2 2-2h5l3 3h8q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7Zm0 3h20"/></svg>Files <span id="count">0</span></h2>
+          <div id="totals" class="stats"></div>
+        </div>
+        <div id="branches" hidden><code id="base"></code> ← <code id="head"></code></div>
+        <div id="empty">
+          <svg width="192" height="124" viewBox="0 0 192 124" fill="none" aria-hidden="true">
+            <ellipse cx="96" cy="64" rx="84" ry="49" fill="#f0f8f6"/>
+            <g stroke="#a1ccc3" stroke-width="1.6" stroke-linecap="round">
+              <path d="M12 81h22q8 0 8-8V47q0-8 8-8h95q8 0 8 8v22q0 8 8 8h17" stroke-dasharray="4 5"/>
+              <path d="M26 39h8m-4-4v8m124-23h10m-5-5v10m-13 73h6m-3-3v6"/>
+              <circle cx="10" cy="81" r="3"/><circle cx="182" cy="77" r="3"/>
+              <rect x="57" y="25" width="65" height="81" rx="8" transform="rotate(-12 89 65)" fill="#d3eee7"/>
+              <path d="M72 23q0-8 8-8h40l17 17v59q0 8-8 8H80q-8 0-8-8z" fill="white" stroke="#549e92"/>
+              <path d="M120 16v11q0 6 6 6h10"/>
+              <path d="M86 67h37M86 77h23M86 87h30" stroke-width="3"/>
+            </g>
+            <path d="m92 39-7 6 7 6m19-12 7 6-7 6m-7-15-5 18" stroke="#08766a" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+            <circle cx="132" cy="87" r="17" fill="#08766a" stroke="white" stroke-width="3"/>
+            <path d="M126 87h12m-6-6v12" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+          <h3>Changes will appear here</h3>
+          <p>Paste a GitHub pull request URL and select Show files.</p>
+        </div>
+        <ul id="files"></ul>
+      </div>
+      <p id="pr-status" class="sr" role="status"></p>
+    </section>
+    <section id="settings" aria-labelledby="settings-title" hidden>
+      <h1 id="settings-title" tabindex="-1">Settings</h1>
+      <p>Manage analysis and review settings for a repository.</p>
+      <form id="load" class="card search">
+        <label for="repo">GitHub repository</label>
+        <div class="row">
+          <input id="repo" required pattern="[^\/\s]+/[^\/\s]+" title="Enter the repository as owner/repo" placeholder="owner/repo" spellcheck="false" autocapitalize="none">
+          <button>Load settings</button>
+        </div>
+      </form>
+      <form id="preferences" class="card" hidden>
+        <h2>Repository <code id="target"></code></h2>
+        <p>SAST and DAST are not available yet. You can save your preferences, but no scans will run.</p>
+        <label class="option">Static analysis (SAST)<input id="sast" type="checkbox" role="switch"></label>
+        <label class="option">Dynamic analysis (DAST)<input id="dast" type="checkbox" role="switch"></label>
+        <label class="option">Maximum suggestions<input id="limit" type="number" min="1" step="1" required></label>
+        <div class="actions"><button>Save changes</button><button type="button" id="reset">Restore defaults</button></div>
+      </form>
+      <p id="settings-status" role="status"></p>
+      <p class="error" id="settings-error" role="alert"></p>
+    </section>
+    <footer>Reviewlab does not post comments on GitHub.</footer>
+  </main>
+</body>
+</html>

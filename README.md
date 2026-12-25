@@ -16,6 +16,20 @@ a repository-scoped token with Pull requests read access.
 clojure -M -m reviewer https://github.com/owner/repo/pull/42
 ```
 
+## Local web UI
+
+From the project root, run `clojure -M:web` (JDK 21+) and open
+[http://127.0.0.1:8080](http://127.0.0.1:8080). Stop with Ctrl+C.
+
+- **Pull request** shows changed files, line counts and commit SHAs. Set
+  `GITHUB_TOKEN` on the server before starting it. No token is sent to the browser.
+- **Settings** loads, saves and resets settings for `owner/repo` without a token.
+  SAST, DAST and the review limit are preferences only. No scanners run and
+  no review is published.
+
+Use only on a trusted local machine. There is no user authentication. Do not
+expose the server over a network. The server holds the RocksDB lock while running.
+
 ## Configuration
 
 `config.edn` defines a shared `:workdir` for future repository clones and
