@@ -5,6 +5,7 @@ pom.xml.asc
 /lib/
 /classes/
 /target/
+/data/
 /checkouts/
 .idea/
 .lein-deps-sum
