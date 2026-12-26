@@ -1,0 +1,10 @@
+**
+!deps.edn
+!resources/
+resources/**
+!resources/logback.xml
+!checks/
+checks/**
+!checks/scan.sh
+!checks/smoke.sh
+!checks/debug.yaml

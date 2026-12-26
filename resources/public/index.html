@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Review queue · Reviewlab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <a href="#pr">Reviewlab</a>
+    <nav aria-label="Main">
+      <a href="#pr" aria-current="page">Queue</a>
+      <a href="#settings">Settings</a>
+    </nav>
+  </header>
+  <main>
+    <noscript>Enable JavaScript to use Reviewlab.</noscript>
+    <section id="pr" aria-labelledby="pr-title">
+      <h1 id="pr-title" tabindex="-1">Review queue</h1>
+      <form id="lookup">
+        <label for="url">GitHub pull request URL</label>
+        <div class="row">
+          <input id="url" type="url" required placeholder="https://github.com/owner/repo/pull/123" spellcheck="false" autocapitalize="none" aria-describedby="pr-error">
+          <button>Add to queue</button>
+        </div>
+        <p id="pr-error" role="alert"></p>
+      </form>
+      <div class="workspace">
+        <aside aria-label="Job history">
+          <div class="summary">
+            <h2>History (<span id="job-count">0</span>)</h2>
+            <button id="refresh" type="button">Refresh</button>
+          </div>
+          <p id="queue-error" role="alert"></p>
+          <div id="jobs"></div>
+        </aside>
+        <article aria-label="Selected review">
+          <p id="pr-status" role="status">Loading reviews…</p>
+          <div id="detail" hidden>
+            <div class="summary"><h2 id="job-title"></h2><strong id="state"></strong></div>
+            <p id="progress" role="status"></p>
+            <p id="job-error" role="alert"></p>
+            <p id="expiry"></p>
+            <details id="metadata">
+              <summary>Revision and settings</summary>
+              <div id="job-url"></div>
+              <div id="branches"></div>
+              <div id="applied"></div>
+            </details>
+            <section id="local-checks" hidden>
+              <h3>Run only code you trust</h3>
+              <p id="local-risk">Local checks run PR code with the server user's permissions, including filesystem and network access. Only run checks if you trust this exact commit.</p>
+              <p>Head SHA: <code id="local-head"></code></p>
+              <p>Skip checks to review the diff only. Neither choice publishes suggestions.</p>
+              <div class="actions">
+                <button id="run" type="button">Run local checks</button>
+                <button id="skip" type="button">Skip checks</button>
+              </div>
+              <p id="run-error" role="alert"></p>
+            </section>
+            <section id="check-panel">
+              <h3>Checks</h3>
+              <div id="checks"></div>
+            </section>
+            <section id="analysis">
+              <div class="summary">
+                <h3>Suggestions (<span id="suggestion-count"></span>)</h3>
+                <button id="approve" type="button" hidden>Approve</button>
+              </div>
+              <p id="review-status"></p>
+              <p id="approval-error" role="alert"></p>
+              <ul id="suggestions"></ul>
+            </section>
+            <section id="file-panel">
+              <div class="summary">
+                <h3>Files (<span id="count"></span>)</h3>
+                <div id="totals"></div>
+              </div>
+              <ul id="files"></ul>
+            </section>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section id="settings" aria-labelledby="settings-title" hidden>
+      <h1 id="settings-title" tabindex="-1">Settings</h1>
+      <form id="load">
+        <label for="repo">GitHub repository</label>
+        <div class="row">
+          <input id="repo" list="repos" autocomplete="off" aria-describedby="repo-status" required pattern="[^\/\s]+/[^\/\s]+" title="Enter the repository as owner/repo" placeholder="owner/repo" spellcheck="false" autocapitalize="none">
+          <button>Load settings</button>
+        </div>
+        <datalist id="repos"></datalist>
+        <p id="repo-status" role="status"></p>
+      </form>
+      <form id="preferences" hidden>
+        <h2 id="target"></h2>
+        <div class="settings-grid">
+          <section>
+            <h3>Analysis</h3>
+            <label><input id="tests" type="checkbox">Tests</label>
+            <label><input id="lint" type="checkbox">Lint</label>
+            <label><input id="sast" type="checkbox">Static analysis (SAST)</label>
+            <label><input id="dast" type="checkbox">Dynamic analysis (DAST)</label>
+            <p id="check-mode"></p>
+            <p>DAST checks HTTP headers on a temporary local app.</p>
+          </section>
+          <section>
+            <h3>Execution</h3>
+            <label>Profile<select id="profile" required></select></label>
+            <label>Timeout (seconds)<input id="timeout" type="number" min="1" max="3600" value="300" required></label>
+            <label>Memory (MiB)<input id="memory-mb" type="number" min="256" max="4096" value="1024" required></label>
+            <label>CPUs<input id="cpus" type="number" min="1" max="4" value="2" required></label>
+          </section>
+          <section>
+            <h3>Retention</h3>
+            <label>Source (days)<input id="source-days" type="number" min="1" max="365" value="1" required></label>
+            <label>Reports (days)<input id="report-days" type="number" min="1" max="365" value="30" required></label>
+          </section>
+          <section>
+            <h3>Review</h3>
+            <label>Maximum suggestions<input id="limit" type="number" min="1" max="9007199254740991" required></label>
+            <p>Publishing suggestions requires your approval.</p>
+          </section>
+        </div>
+        <div class="actions"><button>Save changes</button><button type="button" id="reset">Restore defaults</button></div>
+      </form>
+      <p id="settings-status" role="status"></p>
+      <p id="settings-error" role="alert"></p>
+    </section>
+  </main>
+</body>
+</html>

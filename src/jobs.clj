@@ -1,0 +1,224 @@
+(ns jobs
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.tools.logging :as log]
+            [config :as config]
+            [reviewer :as reviewer]
+            [reports :as reports]
+            [runner :as runner])
+  (:import [java.nio.charset StandardCharsets]
+           [java.util Base64]
+           [java.util.concurrent Executors ExecutorService TimeUnit]
+           [org.rocksdb RocksDB WriteOptions]))
+
+(defn- bytes-of [^String s] (.getBytes s StandardCharsets/UTF_8))
+
+(defn- save! [{:keys [^RocksDB db index]} job]
+  (let [updated (assoc job :updated (System/currentTimeMillis))]
+    (with-open [opts (doto (WriteOptions.) (.setSync true))]
+      (.put db opts (bytes-of (str "job/" (:id job))) (bytes-of (pr-str updated))))
+    (let [previous (get @index (:id job))]
+      (when (or (not= (:stage previous) (:stage job)) (not= (:status previous) (:status job)))
+        (log/logf (if (:error job) :error :info) "job=%s status=%s stage=%s"
+                  (:id job) (:status job) (or (:stage job) "-"))))
+    (swap! index assoc (:id job) (select-keys updated [:id :url :repo :created :updated :status :stage]))
+    updated))
+
+(defn lookup [{:keys [^RocksDB db index]} id]
+  (when (contains? @index id)
+    (when-let [data (.get db (bytes-of (str "job/" id)))]
+      (edn/read-string (String. ^bytes data StandardCharsets/UTF_8)))))
+
+(defn history [{:keys [index]}]
+  (sort-by :created > (vals @index)))
+
+(defn report [{:keys [db defaults] :as queue} id name]
+  (locking db
+    (when-let [job (lookup queue id)]
+      (reports/load-output (io/file (:workdir defaults) id) job name))))
+
+(defn expire! [{:keys [db defaults] :as queue} now]
+  (doseq [{:keys [id status]} (history queue)
+          :when (and (parse-uuid id) (not (#{"queued" "running" "publishing"} status)))]
+    (try
+      (locking db
+        (let [job (lookup queue id)
+              updated (reports/expire! (io/file (:workdir defaults) id) job now)]
+          (when (not= job updated) (save! queue updated))))
+      (catch Exception e
+        (log/errorf "job=%s cleanup failed: %s" id (.getName (class e)))))))
+
+(defn- checkout-error [reason]
+  (throw (ex-info reason {::reviewer/reason reason})))
+
+(defn- git-reason [text]
+  ;; Git stderr can contain credentials, URLs and untrusted remote output.
+  (cond
+    (re-find #"(?i)authentication failed|could not read username|repository not found|error: 40[134]" text)
+    "Check repository access and GitHub token Contents: read permission."
+    (re-find #"(?i)couldn't find remote ref" text) "PR ref not found."
+    (re-find #"(?i)could not resolve host|failed to connect|connection timed out" text) "Cannot reach GitHub."
+    (re-find #"(?i)certificate|SSL connect error" text) "TLS connection failed."
+    (re-find #"(?i)no space left on device" text) "Disk full."
+    (re-find #"(?i)permission denied" text) "Permission denied."
+    (re-find #"(?i)object format|hash algorithm|object-format" text) "Git object format mismatch or unsupported Git version."
+    :else "Git command failed."))
+
+(defn- git! [dir token args]
+  (let [builder (doto (ProcessBuilder. (into ["git" "-c" "core.hooksPath=/dev/null"] args))
+                  (.directory dir))
+        env (.environment builder)]
+    (.clear env)
+    (.putAll env {"PATH" "/usr/bin:/bin" "GIT_CONFIG_NOSYSTEM" "1" "GIT_CONFIG_GLOBAL" "/dev/null"
+                  "GIT_ALLOW_PROTOCOL" "https" "GIT_TERMINAL_PROMPT" "0"})
+    (when token
+      ;; Only the fetch process gets credentials. Never store them in the remote URL or .git/config.
+      (.putAll env {"GIT_CONFIG_COUNT" "1" "GIT_CONFIG_KEY_0" "http.https://github.com/.extraHeader"
+                    "GIT_CONFIG_VALUE_0" (str "Authorization: Basic "
+                                              (.encodeToString (Base64/getEncoder) (bytes-of (str "x-access-token:" token))))}))
+    (let [step (str "git " (if token "fetch" (first args)))
+
+          p (try (.start builder)
+                 (catch java.io.IOException _ (checkout-error (str step ": cannot start Git. Check PATH and workdir."))))
+          error (future
+                  (with-open [in (.getErrorStream p)]
+                    (let [prefix (.readNBytes in 8192)]
+                      (.transferTo in (java.io.OutputStream/nullOutputStream))
+                      (String. prefix StandardCharsets/UTF_8))))]
+      (try
+        (.close (.getOutputStream p))
+        (when-not (.waitFor p 120 TimeUnit/SECONDS)
+          (checkout-error (str step ": timed out after 120 s.")))
+        (when-not (zero? (.exitValue p))
+          (checkout-error (str step " (exit " (.exitValue p) "): " (git-reason (deref error 1000 "")))))
+        (str/trim (slurp (.getInputStream p)))
+        (finally
+          (when (.isAlive p)
+            (with-open [children (.descendants p)]
+              (doseq [child (iterator-seq (.iterator children))] (.destroyForcibly child)))
+            (.destroyForcibly p)))))))
+
+(defn checkout! [dir token {:keys [repo number head]}]
+  (when-not (and (string? head) (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" head))
+    (checkout-error "Invalid PR head: expected a full SHA-1 or SHA-256 commit ID."))
+  (when-not (.mkdir dir)
+    (checkout-error "Cannot create source directory in workdir."))
+  (git! dir nil ["init" "--quiet" "--template=" (if (= 64 (count head)) "--object-format=sha256" "--object-format=sha1")])
+  (git! dir token ["-c" "http.followRedirects=false" "fetch" "--quiet" "--no-tags" "--depth=1"
+                   (str "https://github.com/" repo ".git") (str "refs/pull/" number "/head")])
+  (when-not (= head (git! dir nil ["rev-parse" "FETCH_HEAD"]))
+    (throw (ex-info "Changed revision." {::reviewer/reason "PR head changed. Queue a new review."})))
+  (git! dir nil ["checkout" "--quiet" "--detach" head]))
+
+(defn- checks! [defaults token job record!]
+  (let [dir (io/file (:workdir defaults) (:id job))
+        source (io/file dir "source")
+        settings (:settings job)
+        spec (assoc (:execution settings) :worker (:worker defaults))]
+    (record! :stage "Checking out PR")
+    (when-not (and (.mkdir dir) (.mkdir (io/file dir "reports")))
+      (checkout-error "Cannot create job or reports directory in workdir."))
+    (record! :managed true)
+    (checkout! source token job)
+    (reduce (fn [checks kind]
+              (let [label (name kind)
+                    result (if (get-in settings [:analysis kind :enabled])
+                             (do (record! :stage (str "Running " label))
+                                 (reports/store! dir (runner/check! source label spec)))
+                             {:name label :status "disabled"})
+                    updated (conj checks result)]
+                (log/logf (if (#{"passed" "disabled"} (:status result)) :info :warn)
+                          "job=%s check=%s status=%s duration-ms=%s"
+                          (:id job) label (:status result) (or (:duration result) "-"))
+                (record! :checks updated)
+                updated))
+            [] [:tests :lint :sast :dast])))
+
+(defn- process! [{:keys [db defaults token] :as queue} job]
+  (let [progress (atom job)
+        record! (fn [& kvs] (reset! progress (save! queue (apply assoc @progress kvs))))]
+    (try
+      (record! :status "running" :stage "Loading pull request")
+      (let [pr (reviewer/fetch-pr [(:url job)] token)
+            local? (= :local (:worker defaults))
+            settings (or (:settings job)
+                         (merge (select-keys (config/for-repo db defaults (:repo pr))
+                                             [:analysis :execution :retention :review])
+                                (config/check-mode defaults)))
+            enabled? (some :enabled (vals (:analysis settings)))]
+        (when (and (:head job) (or (not= (:head job) (:head pr)) (not= (:base job) (:base pr))
+                                   (not= local? (:local settings))))
+          (throw (ex-info "Changed job." {::reviewer/reason "PR or execution mode changed. Queue a new review."})))
+        (record! :head (:head pr) :base (:base pr) :settings settings :checks []
+                 :files (mapv #(select-keys % [:filename :status :additions :deletions]) (:files pr)))
+        (if (and local? enabled? (not (boolean? (:run-local job))))
+          (record! :status "waiting" :stage "Waiting for local execution confirmation")
+          (do
+            (when (and enabled? (not (false? (:run-local job))))
+              (checks! defaults token @progress record!))
+            (record! :stage "Preparing suggestions")
+            (let [analysis (reviewer/analyze token (assoc pr :checks (:checks @progress))
+                                             (get-in settings [:review :max-suggestions]))]
+              (save! queue (merge @progress analysis {:status "ready" :stage nil :finished (System/currentTimeMillis)}))))))
+      (catch Exception e
+        (log/errorf "job=%s stage=%s analysis failed: %s" (:id job) (:stage @progress) (.getName (class e)))
+        (record! :status "failed" :finished (System/currentTimeMillis)
+                 :error (or (::reviewer/reason (ex-data e)) (str (:stage @progress) " failed.")))))))
+
+(defn- submit! [{:keys [^ExecutorService worker] :as queue} job]
+  (.execute worker ^Runnable #(process! queue job))
+  job)
+
+(defn enqueue! [{:keys [token worker] :as queue} url]
+  (let [target (reviewer/parse-pr url)]
+    (when (str/blank? token)
+      (throw (ex-info "Missing token." {::reviewer/reason "GITHUB_TOKEN is required."})))
+    (locking worker
+      (submit! queue (save! queue (assoc (select-keys target [:repo :number]) :url url
+                                        :id (str (random-uuid)) :status "queued" :created (System/currentTimeMillis)))))))
+
+(defn resume! [{:keys [worker] :as queue} id head run]
+  (locking worker
+    (let [job (lookup queue id)]
+      (when-not (and (= "waiting" (:status job)) (string? head) (= head (:head job)) (boolean? run))
+        (throw (ex-info "Invalid confirmation." {::reviewer/reason "This revision is not waiting for confirmation."})))
+      (submit! queue (save! queue (assoc job :status "queued" :stage nil :run-local run))))))
+
+(defn start [^RocksDB db defaults token]
+  (let [index (atom {})]
+    (with-open [it (.newIterator db)]
+      (.seek it (bytes-of "job/"))
+      (while (and (.isValid it) (str/starts-with? (String. (.key it) StandardCharsets/UTF_8) "job/"))
+        (let [job (edn/read-string (String. (.value it) StandardCharsets/UTF_8))]
+          (swap! index assoc (:id job) (select-keys job [:id :url :repo :created :updated :status :stage])))
+        (.next it))
+      (.status it))
+    (let [worker (Executors/newSingleThreadScheduledExecutor)
+          queue {:db db :index index :defaults defaults :token token :worker worker}]
+      (doseq [{:keys [id status]} (reverse (history queue))]
+        (case status
+          "queued" (submit! queue (lookup queue id))
+          "running" (save! queue (assoc (lookup queue id) :status "failed" :finished (System/currentTimeMillis)
+                                       :error "Analysis interrupted. Queue a new review."))
+          "publishing" (save! queue (assoc (lookup queue id) :status "unknown"))
+          nil))
+      (.scheduleWithFixedDelay worker ^Runnable #(expire! queue (System/currentTimeMillis)) 0 1 TimeUnit/HOURS)
+      queue)))
+
+(defn approve! [{:keys [db token] :as queue} id preview]
+  (locking db
+    (let [job (lookup queue id)]
+      (when-not (and (= "ready" (:status job)) (seq (:suggestions job)) (= preview (:preview job)))
+        (throw (ex-info "Invalid approval." {::reviewer/reason "This review is not ready or the preview changed."})))
+      (save! queue (assoc job :status "publishing"))
+      (let [result (try
+                     (let [pr (reviewer/fetch-pr [(:url job)] token)
+                           analysis (reviewer/analyze token (assoc pr :checks (:checks job))
+                                                                                 (get-in job [:settings :review :max-suggestions] 5))]
+                       (assoc job :status "published" :published (reviewer/publish! token pr analysis preview)))
+                     (catch Exception e
+                       (if (::reviewer/unknown (ex-data e))
+                         (assoc job :status "unknown")
+                         (assoc job :status "failed" :error (or (::reviewer/reason (ex-data e)) "Cannot publish review.")))))]
+        (save! queue result)))))

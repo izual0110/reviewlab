@@ -1,0 +1,13 @@
+{"clojure"
+ {:tests {:image "reviewlab-clojure:local" :timeout 180
+          :local ["clojure" "-M:test"]
+          :command ["sh" "-ec" "cd /opt/project && exec clojure -M:test"]}
+  :lint {:image "reviewlab-kondo:local" :timeout 90
+         :local ["clj-kondo" "--lint" "." "--cache" "false" "--config" "{:output {:format :json}}"]
+         :command ["sh" "/opt/scan.sh" "lint"]}
+  :sast {:image "reviewlab-semgrep:local" :timeout 120
+         :local ["semgrep" "scan" "--quiet" "--json" "--error" "--metrics=off" "--disable-version-check" "--no-rewrite-rule-ids" "--config" "checks/debug.yaml" "."]
+         :command ["sh" "/opt/scan.sh" "sast"]}
+  :dast {:image "reviewlab-clojure:local" :timeout 90
+         :local ["clojure" "-M" "checks/local-smoke.clj"]
+         :command ["sh" "/opt/smoke.sh"]}}}
