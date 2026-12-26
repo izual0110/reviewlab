@@ -80,6 +80,20 @@
       (is (= [root (str root "/files?per_page=100&page=1") (str root "/files?per_page=100&page=2")]
              @requests)))))
 
+(deftest repositories
+  (let [pages (atom [])
+        names (mapv #(str "org/repo" %) (range 101))]
+    (with-redefs [reviewer/send-request
+                  (fn [req]
+                    (swap! pages conj (str (.uri req)))
+                    (let [page (if (= 1 (count @pages)) (take 100 names) (drop 100 names))]
+                      [200 (json/write-str (map #(hash-map :full_name %) page))]))]
+      (is (nil? (reviewer/repositories nil)))
+      (is (empty? @pages))
+      (is (= names (reviewer/repositories "token")))
+      (is (= ["https://api.github.com/user/repos?sort=full_name&per_page=100&page=1"
+              "https://api.github.com/user/repos?sort=full_name&per_page=100&page=2"] @pages)))))
+
 (deftest page-boundaries
   (doseq [n [0 100 101]]
     (let [calls (atom 0)]

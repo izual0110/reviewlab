@@ -8,18 +8,19 @@
 (deftest trusted-defaults
   (let [defaults (config/load-config)
         remote (assoc defaults :worker ["ssh" "reviewlab-vm" "reviewlab-worker"])]
-    (is (= :local (:worker defaults)))
+    (is (= :podman (:worker defaults)))
+        (is (= {:local false :podman true} (config/check-mode defaults)))
     (is (= ["clojure"] (:profiles defaults)))
     (is (not (contains? defaults :checks)))
     (is (= {:tests {:enabled true} :lint {:enabled true}
-            :sast {:enabled false} :dast {:enabled false}} (:analysis defaults)))
+            :sast {:enabled true} :dast {:enabled true}} (:analysis defaults)))
     (is (= {:profile "clojure" :timeout 300 :memory-mb 1024 :cpus 2} (:execution defaults)))
     (is (= {:source-days 1 :report-days 30} (:retention defaults)))
     (with-redefs [slurp (constantly (pr-str remote))]
       (is (= remote (config/load-config))))
     (doseq [invalid [{:web nil} {:web {:host " " :port 8080}}
                      {:web {:host "0.0.0.0" :port 0}} {:web {:host "0.0.0.0" :port 65536}}
-                     {:worker []} {:worker "sh"} {:worker ["ssh" nil]}
+                     {:worker []} {:worker :unknown} {:worker "sh"} {:worker ["ssh" nil]}
                      {:profiles []} {:profiles [" "]} {:profiles ["other"]}
                      {:checks {}} {:execution {:profile "clojure"}}
                      {:retention {:source-days 0 :report-days 30}}]]
@@ -35,7 +36,7 @@
       (with-open [db (config/open-db defaults)]
         (is (.isDirectory (io/file (:workdir defaults))))
         (is (= defaults (config/for-repo db defaults "org/repo")))
-        (config/save! db "Org/Repo" {:analysis {:sast {:enabled true}} :review {:max-suggestions 3}})
+        (config/save! db "Org/Repo" {:analysis {:sast {:enabled false}} :review {:max-suggestions 3}})
         (doseq [invalid [nil [] {:analysis nil} {:workdir "other"} {:storage {}} {:web {:port 9999}} {:token "secret"}
                          {:worker ["sh"]} {:profiles ["other"]} {:checks {}} {:command ["sh"]}
                          {:analysis {:sast {:enabled "yes"}}} {:analysis {:unknown {:enabled true}}}
@@ -46,7 +47,7 @@
               (pr-str invalid))))
       (with-open [db (config/open-db defaults)]
         (is (= (-> defaults
-                   (assoc-in [:analysis :sast :enabled] true)
+                   (assoc-in [:analysis :sast :enabled] false)
                    (assoc-in [:review :max-suggestions] 3))
                (config/for-repo db defaults "org/repo")))
         (is (= defaults (config/for-repo db defaults "org/other")))

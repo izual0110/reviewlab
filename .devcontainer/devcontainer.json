@@ -1,14 +1,13 @@
 {
   "name": "${localWorkspaceFolderBasename}",
-  "initializeCommand": [
-    "docker", "build", "--target", "podman-seccomp",
-    "--output", "type=local,dest=${localWorkspaceFolder}/target/devcontainer",
-    "${localWorkspaceFolder}/.devcontainer"
-  ],
+  "initializeCommand": ["sh", "${localWorkspaceFolder}/.devcontainer/prepare.sh", "${localWorkspaceFolder}"],
+  "postCreateCommand": "podman-rootless load < target/devcontainer/checks.tar && podman-rootless run --rm --pull=never --network=none --read-only --user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges --tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777 --entrypoint=/bin/sh reviewlab-clojure:local -ec 'test -w /tmp && test ! -w /opt/project && test ! -e /workspaces/reviewlab && clojure -Spath -M:test'",
   "build": { "dockerfile": "Dockerfile" },
   "runArgs": [
     "--publish=127.0.0.1:8080:8080",
     "--security-opt=seccomp=${localWorkspaceFolder}/target/devcontainer/seccomp.json",
+    "--security-opt=apparmor=unconfined",
+    "--memory=4g", "--pids-limit=1024",
     "--tmpfs=/run/user/1000:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000",
     "--mount=type=bind,source=${localEnv:HOME}/.agents/skills,target=/root/.agents/skills,readonly"
   ]

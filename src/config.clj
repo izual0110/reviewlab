@@ -34,14 +34,18 @@
 (defn- nonblank? [s]
   (and (string? s) (not (str/blank? s))))
 
+(defn check-mode [{:keys [worker]}]
+  (cond-> {:local (= :local worker)}
+    (= :podman worker) (assoc :podman true)))
+
 (defn load-config []
   (let [{:keys [web workdir storage worker profiles] :as config}
-        (edn/read-string (slurp "config.edn" :encoding "UTF-8"))]
+        (edn/read-string (slurp (io/resource "config.edn") :encoding "UTF-8"))]
     (when-not (and (only-keys? web #{:host :port}) (nonblank? (:host web)) (in-range? (:port web) 1 65535))
       (throw (ex-info "Expected web.host and web.port (1–65535) in config.edn." {})))
     (when-not (and (nonblank? workdir) (only-keys? storage #{:path}) (nonblank? (:path storage)))
       (throw (ex-info "Expected workdir and storage.path in config.edn." {})))
-    (doseq [items (if (= :local worker) [profiles] [worker profiles])]
+    (doseq [items (if (#{:local :podman} worker) [profiles] [worker profiles])]
       (when-not (and (vector? items) (seq items) (every? nonblank? items))
         (throw (ex-info "Invalid worker or profiles in config.edn." {}))))
     (check-settings profiles (dissoc config :web :workdir :storage :worker :profiles))
@@ -61,6 +65,16 @@
 
 (defn- repo-key [repo]
   (.getBytes (str "config/github/" (str/lower-case repo)) StandardCharsets/UTF_8))
+
+(defn saved-repos [^RocksDB db]
+  (let [prefix (repo-key "")]
+    (with-open [it (.newIterator db)]
+      (.seek it prefix)
+      (loop [repos []]
+        (let [key (when (.isValid it) (String. (.key it) StandardCharsets/UTF_8))]
+          (if (and key (str/starts-with? key "config/github/"))
+            (do (.next it) (recur (conj repos (subs key (alength prefix)))))
+            (do (.status it) repos)))))))
 
 (defn save!
   ([db repo settings] (save! db (load-config) repo settings))

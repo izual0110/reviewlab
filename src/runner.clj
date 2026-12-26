@@ -1,5 +1,6 @@
 (ns runner
   (:require [clojure.data.json :as json]
+            [clojure.tools.logging :as log]
             [worker :as worker])
   (:import [java.io File InputStream]
            [java.lang ProcessBuilder$Redirect]
@@ -20,10 +21,14 @@
       (.directory dir)
       (.redirectError ProcessBuilder$Redirect/DISCARD))))
 
+(def ^:private podman-worker ["clojure" "-M:worker" "podman-rootless"])
+
 (defn- launch [argv]
   (let [builder (ProcessBuilder. ^java.util.List argv)]
-    (.retainAll (.keySet (.environment builder)) ["PATH" "HOME" "JAVA_HOME" "SSH_AUTH_SOCK" "LANG"])
-    (.redirectError builder ProcessBuilder$Redirect/DISCARD)
+    (.retainAll (.keySet (.environment builder))
+                (cond-> ["PATH" "HOME" "JAVA_HOME" "SSH_AUTH_SOCK" "LANG"]
+                  (= argv podman-worker) (conj "LOG_LEVEL")))
+    (.redirectError builder (if (= argv podman-worker) ProcessBuilder$Redirect/INHERIT ProcessBuilder$Redirect/DISCARD))
     (.start builder)))
 
 (defn- response [^InputStream in expected]
@@ -96,9 +101,12 @@
             (exchange dir run header name left error)
             (finally (stop run)))))
       (catch InterruptedException e (throw e))
-      (catch Exception _ (error "unavailable")))))
+      (catch Exception e
+        (log/errorf "check=%s worker transport failed: %s" name (.getName (class e)))
+        (error "unavailable")))))
 
 (defn check! [dir name spec]
-  (if (= :local (:worker spec))
-    (worker/local-check! dir name spec)
+  (case (:worker spec)
+    :local (worker/local-check! dir name spec)
+    :podman (isolated-check! dir name (assoc spec :worker podman-worker))
     (isolated-check! dir name spec)))

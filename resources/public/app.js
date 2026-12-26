@@ -14,6 +14,7 @@ function navigate() {
   document.title = `${title.textContent} · Reviewlab`;
   if (location.hash) title.focus({ preventScroll: true });
   window.scrollTo(0, 0);
+  if (page === 'settings') loadRepositories();
 }
 window.addEventListener('hashchange', navigate);
 navigate();
@@ -50,6 +51,12 @@ function span(className, text) {
   return element;
 }
 
+function stateLabel(status) {
+  const label = span('status', status);
+  label.dataset.state = status;
+  return label;
+}
+
 function stats(additions, deletions) {
   const result = span('stats', '');
   result.append(span('plus', `+${additions}`), span('minus', `−${deletions}`));
@@ -62,7 +69,7 @@ function renderFiles(changes = []) {
   let removed = 0;
   for (const file of changes) {
     const item = document.createElement('li');
-    item.append(span('name', file.filename), span('badge', statuses.get(file.status) ?? file.status),
+    item.append(span('name', file.filename), span('status', statuses.get(file.status) ?? file.status),
       stats(file.additions, file.deletions));
     list.append(item);
     added += file.additions;
@@ -80,29 +87,32 @@ function addReport(check, id, name, expired) {
   button.disabled = !!expired;
   const log = document.createElement('pre');
   log.hidden = true;
+  log.tabIndex = 0;
   log.setAttribute('role', 'status');
   button.onclick = async () => {
-    if (button.disabled) return;
-    button.disabled = true;
+    if (button.disabled || button.hasAttribute('aria-disabled')) return;
+    button.setAttribute('aria-disabled', 'true');
     button.textContent = 'Loading…';
     log.hidden = true;
     try {
       const { output } = await post('/api/report', { id, name });
       if (typeof output !== 'string') throw new Error('The server returned an invalid log.');
       log.textContent = output || 'No output.';
+      log.hidden = false;
+      if (button === document.activeElement) log.focus();
       button.remove();
     } catch (error) {
       log.textContent = error.message;
       button.textContent = 'Retry log';
-      button.disabled = false;
+      button.removeAttribute('aria-disabled');
+      log.hidden = false;
     }
-    log.hidden = false;
   };
   check.append(button, log);
 }
 
 function renderChecks({ id, settings, checks = [], 'reports-expired': expired }) {
-  const unavailable = settings?.local ? 'No result. Check the local tools and server user permissions.' : 'No result. Check worker access, Docker and the configured image.';
+  const unavailable = settings?.local ? 'No result. Check the local tools and server user permissions.' : 'No result. Check worker access, the container runtime and the configured image.';
   const list = byId('checks');
   list.replaceChildren();
   byId('check-panel').hidden = !checks.length;
@@ -113,14 +123,14 @@ function renderChecks({ id, settings, checks = [], 'reports-expired': expired })
     row.className = 'check';
     row.append(span('check-name', name));
     if (duration != null) row.append(span('duration', `${duration} ms`));
-    row.append(span('badge', status));
+    row.append(stateLabel(status));
     check.append(row);
     if (findings?.length) {
       const results = document.createElement('ul');
       for (const { path, line, rule, message, severity } of findings) {
         const item = document.createElement('li');
         item.append(span('name', [path, line].filter(value => value != null).join(':')));
-        if (severity) item.append(span('badge', severity));
+        if (severity) item.append(span('status', severity));
         if (rule) item.append(span('rule', rule));
         item.append(span('message', message));
         results.append(item);
@@ -131,6 +141,7 @@ function renderChecks({ id, settings, checks = [], 'reports-expired': expired })
     if (output) {
       const log = document.createElement('pre');
       log.textContent = output;
+      log.tabIndex = 0;
       check.append(log);
       check.open = status === 'failed';
     }
@@ -191,8 +202,7 @@ function renderHistory() {
       };
     }
     row.setAttribute('aria-pressed', job.id === selected);
-    const state = span('badge', job.status);
-    state.dataset.state = job.status;
+    const state = stateLabel(job.status);
     const date = new Date(job.created).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
     row.replaceChildren(span('subject', titleOf(job)), state, span('date', date));
     if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
@@ -206,8 +216,8 @@ function select(id) {
   current = null;
   byId('checks').replaceChildren();
   byId('detail').hidden = true;
-  byId('empty').hidden = !!id;
-  byId('pr-status').textContent = id ? 'Loading review…' : '';
+  byId('metadata').open = false;
+  byId('pr-status').textContent = id ? 'Loading review…' : 'No reviews yet.';
   approve.hidden = true;
   localChecks.hidden = true;
   renderHistory();
@@ -218,12 +228,12 @@ function canApprove(job) {
     !pending.has(job.id) && !approvalErrors.has(job.id);
 }
 
-function renderApplied({ execution, retention, analysis, review, local } = {}) {
-  const details = local ? ['Local checks'] : [];
+function renderApplied({ execution, retention, analysis, review, local, podman } = {}) {
+  const details = local ? ['Local checks'] : podman ? ['Rootless Podman'] : [];
   if (execution?.profile) details.push(`Profile: ${execution.profile}`);
   if (execution?.timeout != null) details.push(`${execution.timeout} s timeout`);
-  if (!local && execution?.['memory-mb'] != null) details.push(`${execution['memory-mb']} MiB`);
-  if (!local && execution?.cpus != null) details.push(`CPUs: ${execution.cpus}`);
+  if (!local && !podman && execution?.['memory-mb'] != null) details.push(`${execution['memory-mb']} MiB`);
+  if (!local && !podman && execution?.cpus != null) details.push(`CPUs: ${execution.cpus}`);
   const lines = [];
   if (details.length) lines.push(details.join(' · '));
   if (analysis) {
@@ -248,22 +258,23 @@ function renderJob(job) {
   byId('state').textContent = job.status;
   byId('state').dataset.state = job.status;
   byId('job-url').textContent = job.url;
-  byId('branches').textContent = [job.base, job.head].filter(Boolean).join(' ← ');
+  byId('branches').textContent = [job.base && `Base: ${job.base}`, job.head && `Head: ${job.head}`].filter(Boolean).join('\n');
   renderApplied(job.settings ?? {});
   byId('expiry').textContent = [job['source-expired'] && 'Source expired', job['reports-expired'] && 'Reports expired'].filter(Boolean).join(' · ');
   let progress = job.stage || '';
   if (pending.has(job.id)) progress = 'Publishing suggestions…';
   else if (job.status === 'published') progress = `Published suggestions: ${job.published ?? job.suggestions?.length ?? 0}`;
   else if (job.status === 'unknown') progress = 'Publication outcome unknown. Check GitHub before submitting again.';
-  else if (canApprove(job)) progress = 'Approve publishes suggestions as a COMMENT review only. It does not approve the pull request.';
   byId('progress').textContent = progress;
-  byId('job-error').textContent = job.error || approvalErrors.get(job.id) || '';
+  byId('job-error').textContent = job.error || '';
+  byId('approval-error').textContent = job.error ? '' : approvalErrors.get(job.id) || '';
   byId('file-panel').hidden = !job.files;
   byId('analysis').hidden = !job.suggestions;
   renderFiles(job.files);
   if (checksChanged) renderChecks(job);
   renderSuggestions(job);
   approve.hidden = !canApprove(job);
+  if (!approve.hidden) byId('review-status').append(' Approve posts comments only. It does not approve the pull request.');
   byId('detail').hidden = false;
 }
 
@@ -395,6 +406,23 @@ const settingsStatus = byId('settings-status');
 const settingsError = byId('settings-error');
 let loadedRepo = null;
 
+async function loadRepositories() {
+  const list = byId('repos');
+  const status = byId('repo-status');
+  if (list.hasAttribute('aria-busy')) return;
+  list.setAttribute('aria-busy', 'true');
+  status.textContent = 'Loading repositories…';
+  try {
+    const { repos, github } = await post('/api/repos', {});
+    list.replaceChildren(...repos.map(name => new Option(name, name)));
+    status.textContent = github ? '' : 'GitHub list unavailable. Select a known repository or enter owner/repo.';
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    list.removeAttribute('aria-busy');
+  }
+}
+
 function clearFeedback() {
   settingsStatus.textContent = '';
   settingsError.textContent = '';
@@ -424,7 +452,7 @@ async function requestSettings(settings, success) {
   settingsError.textContent = '';
   settingsStatus.textContent = settings ? 'Saving settings…' : 'Loading settings…';
   try {
-    const { analysis, execution, retention, review, profiles, local = false } = await post('/api/settings', { repo: target, settings });
+    const { analysis, execution, retention, review, profiles, local = false, podman = false } = await post('/api/settings', { repo: target, settings });
     if (repo.value !== target) return unload();
     const profile = byId('profile');
     const names = profiles ?? (settings && Array.from(profile.options, option => option.value));
@@ -449,8 +477,10 @@ async function requestSettings(settings, success) {
     profile.value = selectedProfile;
     for (const kind of checkKinds) byId(kind).checked = analysis[kind].enabled;
     for (const [key, value] of Object.entries(values)) byId(key).value = value;
-    byId('memory-mb').parentElement.hidden = byId('cpus').parentElement.hidden = local;
-    byId('check-mode').textContent = local ? 'Local checks run with the server user’s permissions. Only run trusted code.' : 'Checks require a configured worker.';
+    byId('memory-mb').parentElement.hidden = byId('cpus').parentElement.hidden = local || podman;
+    byId('check-mode').textContent = local ? 'Local checks run with the server user’s permissions. Only run trusted code.'
+         : podman ? 'Rootless Podman runs each check in a separate container without external network access.'
+         : 'Checks require a configured worker.';
     byId('target').textContent = target;
     loadedRepo = target;
     preferences.hidden = false;

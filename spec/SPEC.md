@@ -13,13 +13,13 @@ This specification describes the current working tree. The original CLI-only pro
 | GitHub | Pagination, duplicate filtering, revision checks, one inline review | Publication tested with stubbed responses, not confirmed on a disposable GitHub PR. |
 | Checkout | Fetch the PR ref, verify the head, detach at the exact SHA-1 or SHA-256 commit | Both formats tested locally. Verify the GitHub SHA-256 checkout after the fix. No submodules or Git LFS objects. |
 | Storage | RocksDB queue, settings and results; source and raw reports on disk; expiration | No expiration of RocksDB history. No automatic cleanup of legacy layouts. |
-| Local checks | Direct execution for trusted revisions, timeout, bounded logs, optional diff-only flow | No isolation, per-check CPU or memory enforcement. `clj-kondo` and `semgrep` are not installed in the current dev container. |
-| Isolated checks | Worker protocol, Docker runner, image definitions and SSH transport configuration | Real images, Docker execution and remote VM operation not verified. Podman setup is experimental, not a worker backend. |
+| Local checks | Direct execution for trusted revisions, timeout, bounded logs, optional diff-only flow | No isolation, per-check CPU or memory enforcement. The dev container includes `clj-kondo` and `semgrep`. |
+| Isolated checks | Rootless Podman by default, optional Docker worker and SSH transport | Nested Podman shares the outer memory limit; no per-check cgroup. Verify each runtime separately. |
 | Security checks | One example Semgrep rule and a passive HTTP smoke check | Not comprehensive SAST or DAST. No application-specific service stack or mock dependencies. |
 
 ## Interfaces and trust boundary
 
-- Web: `clojure -M:web`. `config.edn` sets `:web {:host "0.0.0.0" :port 8080}`. Docker publishes `127.0.0.1:8080` on the host. Open `http://127.0.0.1:8080`, not `localhost`. The server checks `Host` and the API checks `Origin`; neither authenticates users. Do not expose the service to an untrusted network.
+- Web: `clojure -M:web`. `resources/config.edn` sets `:web {:host "0.0.0.0" :port 8080}`. Docker publishes `127.0.0.1:8080` on the host. Open `http://127.0.0.1:8080`, not `localhost`. The server checks `Host` and the API checks `Origin`; neither authenticates users. Do not expose the service to an untrusted network.
 - CLI: `clojure -M -m reviewer https://github.com/owner/repo/pull/42`. Success exits 0. Failure exits 1 and prints zero counts and a sanitized reason to stderr. This command does not open RocksDB, check out code or run checks.
 - Input: one `https://github.com/{owner}/{repo}/pull/{number}` URL, optionally ending in `/`. The number matches `[1-9][0-9]*`. Reject credentials, ports, queries, fragments and invalid paths before requesting data.
 - GitHub: require a nonblank, repository-scoped `GITHUB_TOKEN`. PR reads need **Pull requests: read**, checkout needs **Contents: read**, publication needs **Pull requests: write**. Use Bearer authentication for `api.github.com` and a process-only HTTPS authorization header for Git fetch from `github.com`. Reject redirects. Never put credentials in the remote URL, logs, job records or browser responses.
@@ -36,6 +36,7 @@ All routes below use same-origin `POST` with `Content-Type: application/json`. T
 | `/api/run` | `{id, head, run}` resumes a waiting job (202). `run` must be a boolean. This does not publish anything. |
 | `/api/report` | `{id, name}` returns the stored check output. Unknown or expired reports return 404. |
 | `/api/approve` | `{id, preview}` requests publication of the whole displayed batch. Inspect the returned job status to determine the outcome. |
+| `/api/repos` | `{}` lists repository names from GitHub, history and saved settings. `github: false` indicates local results only. |
 | `/api/settings` | `{repo}` loads effective settings; `{repo, settings}` replaces overrides. An empty settings object restores defaults. |
 
 ## Job lifecycle
@@ -60,17 +61,17 @@ One background executor handles queued analyses in order. Waiting for user input
 
 ## Checks, configuration and storage
 
-`config.edn` controls the web listener, paths, execution mode, allowed profiles and defaults. `worker.edn` defines trusted commands, images and timeout ceilings. Repository overrides can change check flags, execution profile and limits, retention and suggestion count, **not** commands, worker transport, web listener or storage paths.
+`resources/config.edn` controls the web listener, paths, execution mode, allowed profiles and defaults. `worker.edn` defines trusted commands, images and timeout ceilings. Repository overrides can change check flags, execution profile and limits, retention and suggestion count, **not** commands, worker transport, web listener or storage paths.
 
 | Check | Default | Current behavior |
 | --- | --- | --- |
 | Tests | On | `clojure -M:test`. Local mode uses the PR's dependencies and aliases. |
 | Lint | On | Normalize clj-kondo JSON findings. Selected `unused-binding` findings can produce suggestions. |
-| SAST | Off | Semgrep with `checks/debug.yaml` (`reviewlab.debug-print`). Findings are advisory. |
-| DAST | Off | Start a temporary Reviewlab-compatible app. Check HTTP 200, CSP and `X-Content-Type-Options: nosniff` on loopback. No external target. |
+| SAST | On | Semgrep with `checks/debug.yaml` (`reviewlab.debug-print`). Findings are advisory. |
+| DAST | On | Start a temporary Reviewlab-compatible app. Check HTTP 200, CSP and `X-Content-Type-Options: nosniff` on loopback. No external target. |
 
-- `:worker :local` runs commands in the same checkout. An argv vector instead starts a worker process. The server sends a bounded JSON header and a Git archive over stdin. The Docker worker runs each check in a fresh nonroot container without host mounts, external networking or image pulls. No fallback to local execution.
-- Defaults: profile `clojure`, 300 seconds per check, 1024 MiB and 2 CPUs. Use the smaller of the configured timeout and the check ceiling. CPU and memory limits apply only to the container worker.
+- `:worker :podman` starts the bundled worker with `podman-rootless` automatically. An argv vector selects a custom worker process. The server sends a bounded JSON header and a Git archive over stdin. Rootless Podman and Docker run each check in a fresh nonroot container without workspace mounts, external networking or image pulls. No fallback to local execution. Only `:worker :local` runs commands directly in the checkout.
+- Defaults: profile `clojure`, 300 seconds per check, 1024 MiB and 2 CPUs. Use the smaller of the configured timeout and the check ceiling. Per-check CPU and memory limits apply only to Docker. Nested Podman uses a process limit and shares the dev container's memory limit.
 - Check statuses: `disabled`, `passed`, `failed`, `timeout`, `unavailable`, `invalid report`. Capture at most 64 KiB of combined output. Malformed scanner JSON must not count as a clean result.
 - RocksDB (`:storage :path`) stores job metadata, settings, check summaries, normalized findings, suggestions and publication state. Raw check output is loaded on demand from `:workdir/<id>/reports/<check>.json`. Job transitions and sanitized Git errors go to server stderr. A checkout failure can occur before any check report exists.
 - Check expiration at startup and hourly between jobs. Default retention from completion: source **1 day**, reports **30 days**. Delete only managed subdirectories without following symlinks. The database still contains potentially sensitive findings and snippets after cleanup.
@@ -123,7 +124,7 @@ With no duplicate, expect no write before confirmation and one review after conf
 
 ## Verification and remaining work
 
-**Verified locally:** `clojure -M:test` covers diff parsing, eligibility, pagination, duplicate and revision guards, publication errors, settings, queue recovery, retention, Git checkout, runner limits and the HTTP API. GitHub writes and Docker execution use test doubles. `clojure -M checks/local-smoke.clj` checks a real temporary HTTP server, not the published Docker port.
+**Verified locally:** `clojure -M:test` covers diff parsing, eligibility, pagination, duplicate and revision guards, publication errors, settings, queue recovery, retention, Git checkout, runner limits and the HTTP API. GitHub writes and container execution use test doubles. `clojure -M checks/local-smoke.clj` checks a real temporary HTTP server, not the published Docker port.
 
 ### P0 — close the end-to-end review loop
 
@@ -133,9 +134,9 @@ With no duplicate, expect no write before confirmation and one review after conf
 
 ### P1 — verify the check environments
 
-- [ ] Provision clj-kondo and Semgrep in the intended environment. Verify real JSON reports, source coordinates, the unused-argument suggestion and the debug-print finding. Missing tools must remain distinguishable from passing checks.
+- [ ] Verify real JSON reports, source coordinates, the unused-argument suggestion and the debug-print finding. Missing tools must remain distinguishable from passing checks.
 - [ ] Build the trusted images and run all four checks on an isolated worker. Verify timeouts, resource limits, teardown and report delivery over the selected transport. Verify VM operation separately from local execution.
-- [ ] If nested Podman is retained, rebuild and test `podman-rootless` with VFS. Decide whether to add an explicit Podman backend. A working Podman CLI alone does not change the Docker worker.
+- [ ] Verify all four checks after dev container recreation with rootless Podman and VFS.
 
 ### Not implemented or committed to the MVP
 

@@ -2,7 +2,8 @@
   (:require [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [clojure.tools.logging :as log])
   (:import [java.io ByteArrayOutputStream InputStream OutputStream]
            [java.lang ProcessBuilder$Redirect]
            [java.nio ByteBuffer]
@@ -44,21 +45,25 @@
                  (every? string? command) (seq (first command)) (pos-int? limit))
         (assoc spec :timeout (min timeout limit) :memory-mb memory-mb :cpus cpus)))))
 
-(defn- docker ^ProcessBuilder [args]
-  (let [builder (ProcessBuilder. ^java.util.List (into ["docker"] args))]
+(defn- engine-process ^ProcessBuilder [engine args]
+  (let [builder (ProcessBuilder. ^java.util.List (into [engine] args))]
     (.retainAll (.keySet (.environment builder)) ["PATH" "HOME" "LANG"])
     builder))
 
-(defn- container ^ProcessBuilder [id {:keys [image command memory-mb cpus]}]
+(defn- container ^ProcessBuilder [id {:keys [engine image command memory-mb cpus timeout]}]
   ;; Docker can inject proxies from the client's config even without -e.
   (let [proxies ["HTTP_PROXY" "HTTPS_PROXY" "FTP_PROXY" "ALL_PROXY" "NO_PROXY"
                  "http_proxy" "https_proxy" "ftp_proxy" "all_proxy" "no_proxy"]]
-    (doto (docker (concat ["run" "--rm" "--name" id "--pull=never" "--interactive"
+    (doto (engine-process engine (concat ["run" "--rm" "--name" id "--pull=never" "--interactive"
                            "--network=none" "--read-only" "--user=65534:65534"
                            "--cap-drop=ALL" "--security-opt=no-new-privileges"
-                           (str "--cpus=" cpus) "--pids-limit=128"
-                           (str "--memory=" memory-mb "m") (str "--memory-swap=" memory-mb "m")
                            "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777" "--env=HOME=/tmp"]
+                          (if (= engine "podman-rootless")
+                            ;; Nested Podman has no delegated cgroup. Bound processes and lifetime independently.
+                            ["--cgroups=disabled" "--ulimit=nproc=128:128" "--read-only-tmpfs=false"
+                             "--http-proxy=false" (str "--timeout=" timeout)]
+                            [(str "--cpus=" cpus) "--pids-limit=128"
+                             (str "--memory=" memory-mb "m") (str "--memory-swap=" memory-mb "m")])
                           (map #(str "--env=" % "=") proxies)
                           ["--entrypoint=/bin/sh" "--" image "-c"
                            "mkdir /tmp/work && cd /tmp/work && tar -xf - && cat >/dev/null || exit 125; exec \"$@\" </dev/null"
@@ -74,9 +79,9 @@
       (.transferTo in (OutputStream/nullOutputStream))
       (str (.decode decoder (ByteBuffer/wrap prefix))))))
 
-(defn- cleanup [id]
+(defn- cleanup [engine id]
   (try
-    (let [rm (.start (doto (docker ["rm" "--force" id])
+    (let [rm (.start (doto (engine-process engine ["rm" "--force" id])
                        (.redirectOutput ProcessBuilder$Redirect/DISCARD)
                        (.redirectError ProcessBuilder$Redirect/DISCARD)))]
       (try
@@ -100,15 +105,20 @@
                   (with-open [children (.descendants run)]
                     (doseq [child (iterator-seq (.iterator children))] (.destroyForcibly child))))
                 (.destroyForcibly (.toHandle run))
-                (when-not dir (cleanup id)))
+                (when-not dir (cleanup (:engine spec) id)))
         hook (Thread. ^Runnable stop)]
     (try
       (.addShutdownHook (Runtime/getRuntime) hook)
+      (when-not dir
+        (log/debugf "container=%s engine=%s image=%s timeout=%ds" id (:engine spec) (:image spec) timeout))
       (let [text (async #(output (.getInputStream run)))
             sent (async #(with-open [out (.getOutputStream run)] (.transferTo ^InputStream in out)))]
         (cond
           (not (.waitFor run (left) TimeUnit/MILLISECONDS)) ["timeout" ""]
-          (<= 125 (.exitValue run) 127) ["unavailable" ""]
+          (<= 125 (.exitValue run) 127)
+          (do (log/warnf "Check unavailable: engine=%s image=%s exit=%d"
+                         (or (:engine spec) "local") (or (:image spec) "-") (.exitValue run))
+              ["unavailable" ""])
           (nil? (deref sent (left) nil)) ["timeout" ""]
           :else (if-let [s (deref text (left) nil)]
                   [(if (zero? (.exitValue run)) "passed" "failed") s]
@@ -129,20 +139,26 @@
           (catch java.io.IOException _ ["unavailable" ""]))]
     {:name name :status status :output text :duration (quot (- (System/nanoTime) start) 1000000)}))
 
-(defn- execute [profiles in]
+(defn- execute [engine profiles in]
   (let [start (System/nanoTime)
         request (try (deref (async #(header in)) 5000 nil) (catch Exception _ nil))
         spec (check-spec profiles request)
         [status text] (if spec
-                        (try (run-check in spec) (catch Exception _ ["unavailable" ""]))
-                        ["unavailable" ""])]
+                        (try (run-check in (assoc spec :engine engine))
+                             (catch Exception e
+                               (log/errorf "engine=%s check=%s worker failed: %s"
+                                           engine (:name request) (.getName (class e)))
+                               ["unavailable" ""]))
+                        (do (log/warnf "engine=%s invalid request or profile" engine)
+                            ["unavailable" ""]))]
     {:name (when (string? (:name request)) (:name request)) :status status :output text
      :duration (quot (- (System/nanoTime) start) 1000000)}))
 
-(defn -main [& _]
-  (let [profiles (try (edn/read-string (slurp "worker.edn" :encoding "UTF-8"))
+(defn -main [& args]
+  (let [engine (case (vec args) [] "docker" ["podman-rootless"] "podman-rootless")
+        profiles (try (edn/read-string (slurp "worker.edn" :encoding "UTF-8"))
                       (catch Exception _ {}))
-        result (execute profiles System/in)
+        result (execute engine profiles System/in)
         line (str (json/write-str result) "\n")]
     (deref (async #(do (.write System/out (.getBytes line StandardCharsets/UTF_8))
                        (.flush System/out))) 3000 nil)))

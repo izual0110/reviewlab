@@ -44,7 +44,7 @@
 
 (deftest local-ui
   (let [root (.toFile (Files/createTempDirectory "reviewlab-web" (make-array FileAttribute 0)))
-        defaults (assoc (config/load-config) :workdir (str root "/work") :storage {:path (str root "/db")})
+        defaults (assoc (config/load-config) :worker :local :workdir (str root "/work") :storage {:path (str root "/db")})
         {:keys [url] :as app} (web/start defaults "secret" 0)
         repo {:repo "org/repo"}
         original (assoc (select-keys defaults [:profiles :analysis :execution :retention :review]) :local true)]
@@ -61,6 +61,9 @@
               (is (= 200 status))
               (is (seq content))))
           (is (= 404 (first (request client url "/config.edn" nil nil))))
+          (is (= 403 (first (request client url "/api/repos" "https://example.com" {}))))
+          (with-redefs [reviewer/send-request (constantly [200 "[]"])]
+            (is (= [200 {:repos [] :github true}] (post "/api/repos" {}))))
           (is (= 403 (first (request client url "/api/settings" "https://example.com" repo))))
           (is (= 400 (first (post "/api/settings" {:repo "org/.."}))))
           (is (= 400 (first (post "/api/settings" (assoc repo :settings {:token "secret"})))))
@@ -68,6 +71,11 @@
           (let [updated (assoc-in original [:review :max-suggestions] 2)]
             (is (= [200 updated] (post "/api/settings" (assoc repo :settings (dissoc updated :profiles :local)))))
             (is (= [200 updated] (post "/api/settings" repo)))
+            (with-redefs [jobs/history (constantly [{:repo "org/older"}])
+                          reviewer/send-request (constantly [200 "[{\"full_name\":\"Org/Repo\"},{\"full_name\":\"a/new\"}]"])]
+              (is (= [200 {:repos ["a/new" "org/older" "Org/Repo"] :github true}] (post "/api/repos" {}))))
+            (with-redefs [reviewer/send-request (constantly [403 "denied"])]
+              (is (= [200 {:repos ["org/repo"] :github false}] (post "/api/repos" {}))))
             (is (= [200 original] (post "/api/settings" (assoc repo :settings {})))))
           (let [input {:url "https://github.com/org/repo/pull/7"}
                 file {:filename "app.clj" :patch "@@ -0,0 +1,3 @@\n+;;Fix\n+(defn foo [arg] 2)\n+;;Next" :status "added" :additions 3 :deletions 0}
@@ -75,7 +83,8 @@
                 revision (atom "abc")
                 payload (atom nil)
                 calls (atom [])]
-            (is (= 200 (first (post "/api/settings" (assoc repo :settings {:review {:max-suggestions 2}})))))
+            (is (= 200 (first (post "/api/settings" (assoc repo :settings {:review {:max-suggestions 2}
+                                                                              :analysis {:sast {:enabled false} :dast {:enabled false}}})))))
             (is (= 400 (first (post "/api/queue" {:url "not a PR"}))))
             (is (= 404 (first (post "/api/job" {:id "missing"}))))
             (is (= 403 (first (request client url "/api/approve" "https://example.com" {}))))

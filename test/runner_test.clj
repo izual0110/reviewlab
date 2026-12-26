@@ -56,8 +56,10 @@
                   (with-redefs [clojure.core/slurp (fn [path & _]
                                                      (when (= path "worker.edn")
                                                        (pr-str {"clojure" {:lint {:image "stub" :command ["check"] :timeout 3}}})))
-                                worker/docker (fn [_] (ProcessBuilder. ["tar" "-xOf" "-"]))]
-                    (worker/-main)))
+                                worker/engine-process (fn [engine _]
+                                                        (assert (= "podman-rootless" engine))
+                                                        (ProcessBuilder. ["tar" "-xOf" "-"]))]
+                    (worker/-main "podman-rootless")))
         argv ["java" "-cp" (System/getProperty "java.class.path") "clojure.main" "-e" (pr-str stub)]
         reply (runner/check! *dir* "lint" (assoc spec :worker argv))]
     (is (= (dissoc result :duration) (dissoc reply :duration)))

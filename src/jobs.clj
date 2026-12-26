@@ -2,6 +2,7 @@
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [clojure.tools.logging :as log]
             [config :as config]
             [reviewer :as reviewer]
             [reports :as reports]
@@ -19,8 +20,8 @@
       (.put db opts (bytes-of (str "job/" (:id job))) (bytes-of (pr-str updated))))
     (let [previous (get @index (:id job))]
       (when (or (not= (:stage previous) (:stage job)) (not= (:status previous) (:status job)))
-        (binding [*out* *err*]
-          (println "Reviewlab job" (:id job) (:status job) (or (:stage job) "") (or (:error job) "")))))
+        (log/logf (if (:error job) :error :info) "job=%s status=%s stage=%s"
+                  (:id job) (:status job) (or (:stage job) "-"))))
     (swap! index assoc (:id job) (select-keys updated [:id :url :repo :created :updated :status :stage]))
     updated))
 
@@ -45,8 +46,8 @@
         (let [job (lookup queue id)
               updated (reports/expire! (io/file (:workdir defaults) id) job now)]
           (when (not= job updated) (save! queue updated))))
-      (catch Exception _
-        (binding [*out* *err*] (println "Cleanup failed for job" id))))))
+      (catch Exception e
+        (log/errorf "job=%s cleanup failed: %s" id (.getName (class e)))))))
 
 (defn- checkout-error [reason]
   (throw (ex-info reason {::reviewer/reason reason})))
@@ -127,6 +128,9 @@
                                  (reports/store! dir (runner/check! source label spec)))
                              {:name label :status "disabled"})
                     updated (conj checks result)]
+                (log/logf (if (#{"passed" "disabled"} (:status result)) :info :warn)
+                          "job=%s check=%s status=%s duration-ms=%s"
+                          (:id job) label (:status result) (or (:duration result) "-"))
                 (record! :checks updated)
                 updated))
             [] [:tests :lint :sast :dast])))
@@ -139,8 +143,9 @@
       (let [pr (reviewer/fetch-pr [(:url job)] token)
             local? (= :local (:worker defaults))
             settings (or (:settings job)
-                         (assoc (select-keys (config/for-repo db defaults (:repo pr))
-                                             [:analysis :execution :retention :review]) :local local?))
+                         (merge (select-keys (config/for-repo db defaults (:repo pr))
+                                             [:analysis :execution :retention :review])
+                                (config/check-mode defaults)))
             enabled? (some :enabled (vals (:analysis settings)))]
         (when (and (:head job) (or (not= (:head job) (:head pr)) (not= (:base job) (:base pr))
                                    (not= local? (:local settings))))
@@ -157,6 +162,7 @@
                                              (get-in settings [:review :max-suggestions]))]
               (save! queue (merge @progress analysis {:status "ready" :stage nil :finished (System/currentTimeMillis)}))))))
       (catch Exception e
+        (log/errorf "job=%s stage=%s analysis failed: %s" (:id job) (:stage @progress) (.getName (class e)))
         (record! :status "failed" :finished (System/currentTimeMillis)
                  :error (or (::reviewer/reason (ex-data e)) (str (:stage @progress) " failed.")))))))
 

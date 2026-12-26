@@ -94,10 +94,10 @@
           (is (= [check] (:checks (jobs/lookup queue id)))))))))
 
 (deftest restart-queue
-  (let [defaults (assoc (config/load-config) :worker ["clojure" "-M:worker"] :workdir (str *root* "/work") :storage {:path (str *root* "/db")})
+  (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})
         calls (atom [])]
     (with-open [db (config/open-db defaults)]
-      (config/save! db "org/repo" {:analysis {:sast {:enabled true} :dast {:enabled true}}})
+
       (let [queue (jobs/start db defaults "secret")]
         (with-open [_worker (:worker queue)]
           (doseq [state ["running" "publishing" "queued"]]

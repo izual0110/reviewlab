@@ -8,12 +8,14 @@ ENV CLJ_CONFIG=/opt/clojure-config CLJ_CACHE=/opt/classpath \
     CLJ_JVM_OPTS=-Duser.home=/opt/clojure-home
 WORKDIR /opt/project
 COPY deps.edn ./deps.edn
+COPY resources/logback.xml ./resources/logback.xml
 COPY checks/smoke.sh /opt/smoke.sh
 RUN command -v git && command -v curl && command -v grep && \
     mkdir -p "$CLJ_CONFIG" "$CLJ_CACHE" /opt/clojure-home && \
     chown -R 65534:65534 "$CLJ_CONFIG" "$CLJ_CACHE" /opt/clojure-home && \
     ln -s /tmp/work/src src && ln -s /tmp/work/test test && \
-    echo '{:web {:host "127.0.0.1" :port 8080} :workdir "/tmp/jobs" :storage {:path "/tmp/db"} :worker :local :profiles ["clojure"] :analysis {:tests {:enabled true} :lint {:enabled true} :sast {:enabled false} :dast {:enabled false}} :execution {:profile "clojure" :timeout 300 :memory-mb 1024 :cpus 2} :retention {:source-days 1 :report-days 30} :review {:max-suggestions 5}}' > config.edn
+    ln -s /tmp/work/resources/public resources/public && \
+    echo '{:web {:host "127.0.0.1" :port 8080} :workdir "/tmp/jobs" :storage {:path "/tmp/db"} :worker :podman :profiles ["clojure"] :analysis {:tests {:enabled true} :lint {:enabled true} :sast {:enabled true} :dast {:enabled true}} :execution {:profile "clojure" :timeout 300 :memory-mb 1024 :cpus 2} :retention {:source-days 1 :report-days 30} :review {:max-suggestions 5}}' > resources/config.edn
 # Resolve in the same non-writable project directory and as the same UID as at runtime.
 USER 65534:65534
 ENV HOME=/tmp

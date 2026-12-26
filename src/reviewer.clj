@@ -79,6 +79,13 @@
       (fail (str "GitHub HTTP " status)))
     (json/read-str body :key-fn keyword)))
 
+(defn repositories [token]
+  (when-not (str/blank? token)
+    (loop [page 1, repos []]
+      (let [rows (get-json token (str "/user/repos?sort=full_name&per_page=100&page=" page))
+            names (into repos (map :full_name) rows)]
+        (if (= 100 (count rows)) (recur (inc page) names) names)))))
+
 (defn parse-pr [url]
   (let [[_ owner repo number]
         (when (string? url)

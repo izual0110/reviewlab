@@ -21,7 +21,7 @@ clojure -M -m reviewer https://github.com/owner/repo/pull/42
 From the project root, run `clojure -M:web` (JDK 21+) and open
 [http://127.0.0.1:8080](http://127.0.0.1:8080). Stop with Ctrl+C.
 
-The `:web` section of `config.edn` sets the listener to `0.0.0.0:8080` for Docker.
+The `:web` section of `resources/config.edn` sets the listener to `0.0.0.0:8080` for Docker.
 The dev container publishes it only on the host's `127.0.0.1`. If you change the
 port, update both sides of `--publish` in `.devcontainer/devcontainer.json` and
 rebuild. For use outside Docker, set `:host` to `"127.0.0.1"` first.
@@ -43,7 +43,8 @@ on the host and rebuild the dev container if the mapping is missing.
    read and Pull requests read access. Publishing also requires Pull requests
    write access. The token goes to the GitHub API and the HTTPS Git fetch from
    `github.com`. It is not passed to the browser or in the check environment.
-2. Select **Add to queue**. In local mode, the job waits for a decision before
+2. Select **Add to queue**. Rootless Podman starts enabled checks automatically.
+   Only in local mode, the job waits for a decision before
    running any enabled checks. Verify the PR and head SHA, then select **Run
    local checks** only for trusted code. **Skip checks** runs only built-in diff
    analysis, without checkout. The server checks both SHAs again and fetches
@@ -71,14 +72,51 @@ measured from completion. These periods are captured when analysis starts.
 Older layouts are not deleted. RocksDB retains history, normalized findings and
 suggestions even after cleanup. Protect both directories as sensitive data.
 
+In **Settings**, choose a repository or type `owner/repo`. Opening Settings lists
+repositories accessible to `GITHUB_TOKEN`, including private names, alongside
+review history and saved repositories. Manual entry works without GitHub access.
+
 **Settings** controls the maximum number of suggestions per repository (default
 five). The limit applies before filtering existing comments, so rerunning the same
 analysis does not publish the next batch. Skipped items include eligible files
-without a patch and findings over the limit. SAST and DAST are opt-in.
+without a patch and findings over the limit. All four checks are enabled by default. Saved repository settings override these defaults.
+
+### Logs
+
+`clojure.tools.logging` uses SLF4J and Logback. `clojure -M:web` writes to
+`data/logs/reviewlab.log` and `clojure -M:worker` to `data/logs/worker.log`,
+relative to each process's working directory. Logback creates the directory,
+rotates files daily (UTC) or at 10 MB, and keeps up to 14 days of compressed
+archives (100 MB per service). Logs also go to stderr; worker stdout is reserved
+for JSON. Tests use stderr only. The default level is `INFO`. Use `LOG_LEVEL=DEBUG clojure -M:web`
+for container diagnostics. To change just one namespace, add
+`<logger name="worker" level="DEBUG"/>` before `<root>` in `resources/logback.xml`.
+Filter by `job=<id>` to follow a review. Raw check output stays in the job reports.
 
 ### Check runner
 
-The default `:worker :local` in `config.edn` runs `:local` commands from the
+The default `:worker :podman` in `resources/config.edn` runs each check in a fresh
+rootless Podman container. Only the Git archive goes to the check, not the
+workspace, credentials or database. No Docker socket is mounted. There is no
+fallback to local execution.
+
+Rebuild the dev container from a trusted checkout. The host needs `sh` and
+Docker with BuildKit. `.devcontainer/prepare.sh` builds the check images and
+exports them to `target/devcontainer/checks.tar`. On creation the container
+loads them into the `worker` user's Podman storage. Check with `podman-rootless images`.
+Recreate the container after changing the images or `deps.edn`. Restart the web
+server after changing `:worker` and queue a new job; old waiting jobs retain
+their original mode.
+
+**Isolation limits:** nested mounts require the outer dev container to run
+without Docker's default AppArmor profile. The seccomp profile stays active.
+The outer container has a shared 4 GiB memory limit and a 1024-process limit.
+Nested Podman has no delegated cgroup. It limits time and processes, not CPU or
+memory per check. For hostile code, use a separate worker VM.
+
+### Optional local checks
+
+Setting `:worker :local` in `resources/config.edn` runs `:local` commands from the
 server's `worker.edn` directly in the checked-out PR. No Docker or Podman needed.
 **Trusted revisions only:** checks share the server user's filesystem access,
 network and permissions, including access to mounted files, other processes and
@@ -88,20 +126,21 @@ Timeouts and the 64 KiB output cap apply; per-check CPU and RAM limits do not.
 
 - Tests use `clojure -M:test` and the PR's own aliases. Dependencies may be
   downloaded. Checks share a working tree and can change it.
-- Lint and SAST require `clj-kondo` and `semgrep` on PATH. A missing tool is
+- The dev container includes `clj-kondo` and `semgrep`. Outside the container,
+  put both on PATH for lint and SAST. A missing tool is
   reported as `unavailable`. The local Semgrep rule is `checks/debug.yaml`.
 - The local HTTP smoke check targets Reviewlab-compatible projects. It starts
   a temporary app with a fresh database on a loopback port chosen by the OS.
   It does not contact the running server on port 8080.
 
-### Optional isolated worker
+### Optional Docker worker
 
 For untrusted PRs use a separate isolated VM and do not mount the Docker socket
 in the web container. The worker needs Docker CLI, Docker Engine and the
 [prebuilt check images](checks/README.md). To run the Docker worker on the same
 machine instead, set `:worker ["clojure" "-M:worker"]`.
 
-1. Install a trusted copy of `deps.edn`, `worker.edn`, `src/worker.clj`, the
+1. Install a trusted copy of `deps.edn`, `worker.edn`, `src/worker.clj`, `resources/logback.xml`, the
    Clojure CLI and JDK 21+ on the VM. Run `clojure -P -M:worker` from that
    directory and build the images there. Keep GitHub credentials, the database
    and the server workdir off the VM. The VM receives the repository snapshot.
@@ -109,7 +148,7 @@ machine instead, set `:worker ["clojure" "-M:worker"]`.
    trusted worker directory and runs `exec clojure -M:worker`. Disable forwarding,
    PTY and interactive shells. Verify the VM host key before use. Keep stdout
    reserved for the result. Use a dedicated credential, not agent forwarding.
-3. In the server's `config.edn`, set `:worker ["ssh" "-T" "-o" "BatchMode=yes"
+3. In the server's `resources/config.edn`, set `:worker ["ssh" "-T" "-o" "BatchMode=yes"
    "-o" "StrictHostKeyChecking=yes" "reviewlab-vm"]` using your SSH host alias.
    Restart the web service. The server sends one JSON header with a check name,
    profile and resource limits followed by the Git archive on stdin. The worker
@@ -122,17 +161,17 @@ CSP and `nosniff`. This is not comprehensive security testing. Other projects
 need their own trusted profile and preloaded dependencies.
 
 Each check gets a fresh nonroot container with no external network, host mounts
-or image pulls. The root is read-only with 256 MiB of temporary space. Defaults
-are 1024 MiB RAM and two CPUs. The lower of the job and worker timeouts applies.
+or image pulls. The root is read-only with 256 MiB of temporary space. Docker defaults
+to 1024 MiB RAM and two CPUs. The lower of the job and worker timeouts applies.
 Output is capped at 64 KiB. Invalid or truncated scanner JSON is not a clean
-result. Missing Docker or images produce `unavailable`, never a host fallback.
+result. Missing runtimes or images produce `unavailable`, never a host fallback.
 
 Use only on a trusted local machine. There is no user authentication. Do not
 expose the server over a network. The server holds the RocksDB lock while running.
 
 ## Configuration
 
-`config.edn` defines a shared `:workdir` for repository checkouts and
+`resources/config.edn` defines a shared `:workdir` for repository checkouts and
 analysis, a separate RocksDB directory (`:storage :path`), and defaults for
 analysis and review. Paths are relative to the process working directory.
 The read-only PR command does not clone repositories, run scanners or open

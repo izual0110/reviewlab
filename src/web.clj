@@ -1,6 +1,7 @@
 (ns web
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
+            [clojure.tools.logging :as log]
             [config :as config]
             [jobs :as jobs]
             [reviewer :as reviewer])
@@ -22,14 +23,23 @@
     (try
       (when (contains? body :settings)
         (config/save! db defaults repo settings))
-      (response 200 (assoc (select-keys (config/for-repo db defaults repo) [:profiles :analysis :execution :retention :review])
-                           :local (= :local (:worker defaults))))
+      (response 200 (merge (select-keys (config/for-repo db defaults repo) [:profiles :analysis :execution :retention :review])
+                           (config/check-mode defaults)))
       (catch clojure.lang.ExceptionInfo _
         (response 400 {:error "Invalid repository settings."})))))
+
+(defn- repositories [{:keys [db token] :as queue}]
+  (let [github (try (reviewer/repositories token)
+                    (catch java.io.IOException _ nil)
+                    (catch clojure.lang.ExceptionInfo _ nil))
+        names (concat github (keep :repo (jobs/history queue)) (config/saved-repos db))]
+    (response 200 {:repos (into (sorted-set-by String/CASE_INSENSITIVE_ORDER) names)
+                   :github (some? github)})))
 
 (defn- api [{:keys [db defaults] :as queue} path {:keys [id url preview] :as body}]
   (try
     (case path
+      "/api/repos" (repositories queue)
       "/api/settings" (settings db defaults body)
       "/api/queue" (if (contains? body :url)
                      (response 202 (jobs/enqueue! queue url))
@@ -56,7 +66,7 @@
     (cond
       (not= host (.getFirst headers "Host")) (response 403 {:error "Invalid host."})
       (and resource (= "GET" method)) [200 mime (slurp (io/resource resource) :encoding "UTF-8")]
-      (not (#{"/api/queue" "/api/job" "/api/report" "/api/run" "/api/approve" "/api/settings"} path)) (response 404 {:error "Not found."})
+      (not (#{"/api/queue" "/api/job" "/api/report" "/api/run" "/api/approve" "/api/settings" "/api/repos"} path)) (response 404 {:error "Not found."})
       (not= "POST" method) (response 405 {:error "Use the POST method."})
       (not= (str "http://" host) (.getFirst headers "Origin")) (response 403 {:error "Invalid request origin."})
       (not= "application/json" (.getFirst headers "Content-Type")) (response 415 {:error "Expected JSON."})
@@ -72,7 +82,9 @@
 (defn- serve [^HttpExchange exchange queue]
   (with-open [exchange exchange]
     (let [[status mime content] (try (route exchange queue)
-                                     (catch Exception _ (response 500 {:error "Internal server error."})))
+                                     (catch Exception e
+                                       (log/errorf "Request failed: %s" (.getName (class e)))
+                                       (response 500 {:error "Internal server error."})))
           data (.getBytes ^String content StandardCharsets/UTF_8)]
       (doto (.getResponseHeaders exchange)
         (.set "Content-Type" (str mime "; charset=utf-8"))
@@ -108,4 +120,5 @@
   (let [defaults (config/load-config)
         app (start defaults (System/getenv "GITHUB_TOKEN") (get-in defaults [:web :port]))]
     (.addShutdownHook (Runtime/getRuntime) (Thread. #(stop app)))
-    (println "Reviewlab" (:url app) "listening on" (str (.getAddress ^HttpServer (:server app))))))
+    (log/infof "Reviewlab %s listening on %s worker=%s" (:url app) (.getAddress ^HttpServer (:server app))
+               (case (:worker defaults) :podman "podman" :local "local" "external"))))
