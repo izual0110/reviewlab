@@ -1,13 +1,15 @@
 {
   "name": "${localWorkspaceFolderBasename}",
+  "initializeCommand": [
+    "docker", "build", "--target", "podman-seccomp",
+    "--output", "type=local,dest=${localWorkspaceFolder}/target/devcontainer",
+    "${localWorkspaceFolder}/.devcontainer"
+  ],
   "build": { "dockerfile": "Dockerfile" },
-  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
-  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
-  "containerEnv": { "REVIEWLAB_BIND": "0.0.0.0" },
   "runArgs": [
     "--publish=127.0.0.1:8080:8080",
+    "--security-opt=seccomp=${localWorkspaceFolder}/target/devcontainer/seccomp.json",
+    "--tmpfs=/run/user/1000:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000",
     "--mount=type=bind,source=${localEnv:HOME}/.agents/skills,target=/root/.agents/skills,readonly"
-  ],
-
-  "shutdownAction": "stopContainer"
+  ]
 }

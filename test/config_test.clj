@@ -17,7 +17,9 @@
     (is (= {:source-days 1 :report-days 30} (:retention defaults)))
     (with-redefs [slurp (constantly (pr-str remote))]
       (is (= remote (config/load-config))))
-    (doseq [invalid [{:worker []} {:worker "sh"} {:worker ["ssh" nil]}
+    (doseq [invalid [{:web nil} {:web {:host " " :port 8080}}
+                     {:web {:host "0.0.0.0" :port 0}} {:web {:host "0.0.0.0" :port 65536}}
+                     {:worker []} {:worker "sh"} {:worker ["ssh" nil]}
                      {:profiles []} {:profiles [" "]} {:profiles ["other"]}
                      {:checks {}} {:execution {:profile "clojure"}}
                      {:retention {:source-days 0 :report-days 30}}]]
@@ -34,7 +36,7 @@
         (is (.isDirectory (io/file (:workdir defaults))))
         (is (= defaults (config/for-repo db defaults "org/repo")))
         (config/save! db "Org/Repo" {:analysis {:sast {:enabled true}} :review {:max-suggestions 3}})
-        (doseq [invalid [nil [] {:analysis nil} {:workdir "other"} {:storage {}} {:token "secret"}
+        (doseq [invalid [nil [] {:analysis nil} {:workdir "other"} {:storage {}} {:web {:port 9999}} {:token "secret"}
                          {:worker ["sh"]} {:profiles ["other"]} {:checks {}} {:command ["sh"]}
                          {:analysis {:sast {:enabled "yes"}}} {:analysis {:unknown {:enabled true}}}
                          {:analysis {:tests {:enabled true :command ["sh"]}}}

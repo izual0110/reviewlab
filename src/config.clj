@@ -35,14 +35,16 @@
   (and (string? s) (not (str/blank? s))))
 
 (defn load-config []
-  (let [{:keys [workdir storage worker profiles] :as config}
+  (let [{:keys [web workdir storage worker profiles] :as config}
         (edn/read-string (slurp "config.edn" :encoding "UTF-8"))]
+    (when-not (and (only-keys? web #{:host :port}) (nonblank? (:host web)) (in-range? (:port web) 1 65535))
+      (throw (ex-info "Expected web.host and web.port (1–65535) in config.edn." {})))
     (when-not (and (nonblank? workdir) (only-keys? storage #{:path}) (nonblank? (:path storage)))
       (throw (ex-info "Expected workdir and storage.path in config.edn." {})))
     (doseq [items (if (= :local worker) [profiles] [worker profiles])]
       (when-not (and (vector? items) (seq items) (every? nonblank? items))
         (throw (ex-info "Invalid worker or profiles in config.edn." {}))))
-    (check-settings profiles (dissoc config :workdir :storage :worker :profiles))
+    (check-settings profiles (dissoc config :web :workdir :storage :worker :profiles))
     (when-not (and (= 4 (count (:analysis config))) (= 4 (count (:execution config)))
                    (= 2 (count (:retention config))) (:max-suggestions (:review config)))
       (throw (ex-info "Missing defaults in config.edn." {})))

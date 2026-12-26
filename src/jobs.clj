@@ -6,8 +6,7 @@
             [reviewer :as reviewer]
             [reports :as reports]
             [runner :as runner])
-  (:import [java.lang ProcessBuilder$Redirect]
-           [java.nio.charset StandardCharsets]
+  (:import [java.nio.charset StandardCharsets]
            [java.util Base64]
            [java.util.concurrent Executors ExecutorService TimeUnit]
            [org.rocksdb RocksDB WriteOptions]))
@@ -18,6 +17,10 @@
   (let [updated (assoc job :updated (System/currentTimeMillis))]
     (with-open [opts (doto (WriteOptions.) (.setSync true))]
       (.put db opts (bytes-of (str "job/" (:id job))) (bytes-of (pr-str updated))))
+    (let [previous (get @index (:id job))]
+      (when (or (not= (:stage previous) (:stage job)) (not= (:status previous) (:status job)))
+        (binding [*out* *err*]
+          (println "Reviewlab job" (:id job) (:status job) (or (:stage job) "") (or (:error job) "")))))
     (swap! index assoc (:id job) (select-keys updated [:id :url :repo :created :updated :status :stage]))
     updated))
 
@@ -45,10 +48,25 @@
       (catch Exception _
         (binding [*out* *err*] (println "Cleanup failed for job" id))))))
 
+(defn- checkout-error [reason]
+  (throw (ex-info reason {::reviewer/reason reason})))
+
+(defn- git-reason [text]
+  ;; Git stderr can contain credentials, URLs and untrusted remote output.
+  (cond
+    (re-find #"(?i)authentication failed|could not read username|repository not found|error: 40[134]" text)
+    "Check repository access and GitHub token Contents: read permission."
+    (re-find #"(?i)couldn't find remote ref" text) "PR ref not found."
+    (re-find #"(?i)could not resolve host|failed to connect|connection timed out" text) "Cannot reach GitHub."
+    (re-find #"(?i)certificate|SSL connect error" text) "TLS connection failed."
+    (re-find #"(?i)no space left on device" text) "Disk full."
+    (re-find #"(?i)permission denied" text) "Permission denied."
+    (re-find #"(?i)object format|hash algorithm|object-format" text) "Git object format mismatch or unsupported Git version."
+    :else "Git command failed."))
+
 (defn- git! [dir token args]
   (let [builder (doto (ProcessBuilder. (into ["git" "-c" "core.hooksPath=/dev/null"] args))
-                  (.directory dir)
-                  (.redirectError ProcessBuilder$Redirect/DISCARD))
+                  (.directory dir))
         env (.environment builder)]
     (.clear env)
     (.putAll env {"PATH" "/usr/bin:/bin" "GIT_CONFIG_NOSYSTEM" "1" "GIT_CONFIG_GLOBAL" "/dev/null"
@@ -58,11 +76,21 @@
       (.putAll env {"GIT_CONFIG_COUNT" "1" "GIT_CONFIG_KEY_0" "http.https://github.com/.extraHeader"
                     "GIT_CONFIG_VALUE_0" (str "Authorization: Basic "
                                               (.encodeToString (Base64/getEncoder) (bytes-of (str "x-access-token:" token))))}))
-    (let [p (.start builder)]
+    (let [step (str "git " (if token "fetch" (first args)))
+
+          p (try (.start builder)
+                 (catch java.io.IOException _ (checkout-error (str step ": cannot start Git. Check PATH and workdir."))))
+          error (future
+                  (with-open [in (.getErrorStream p)]
+                    (let [prefix (.readNBytes in 8192)]
+                      (.transferTo in (java.io.OutputStream/nullOutputStream))
+                      (String. prefix StandardCharsets/UTF_8))))]
       (try
         (.close (.getOutputStream p))
-        (when-not (and (.waitFor p 120 TimeUnit/SECONDS) (zero? (.exitValue p)))
-          (throw (ex-info "Checkout failed." {})))
+        (when-not (.waitFor p 120 TimeUnit/SECONDS)
+          (checkout-error (str step ": timed out after 120 s.")))
+        (when-not (zero? (.exitValue p))
+          (checkout-error (str step " (exit " (.exitValue p) "): " (git-reason (deref error 1000 "")))))
         (str/trim (slurp (.getInputStream p)))
         (finally
           (when (.isAlive p)
@@ -71,9 +99,11 @@
             (.destroyForcibly p)))))))
 
 (defn checkout! [dir token {:keys [repo number head]}]
-  (when-not (and (re-matches #"[0-9a-f]{40}" head) (.mkdir dir))
-    (throw (ex-info "Cannot create checkout." {})))
-  (git! dir nil ["init" "--quiet" "--template="])
+  (when-not (and (string? head) (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" head))
+    (checkout-error "Invalid PR head: expected a full SHA-1 or SHA-256 commit ID."))
+  (when-not (.mkdir dir)
+    (checkout-error "Cannot create source directory in workdir."))
+  (git! dir nil ["init" "--quiet" "--template=" (if (= 64 (count head)) "--object-format=sha256" "--object-format=sha1")])
   (git! dir token ["-c" "http.followRedirects=false" "fetch" "--quiet" "--no-tags" "--depth=1"
                    (str "https://github.com/" repo ".git") (str "refs/pull/" number "/head")])
   (when-not (= head (git! dir nil ["rev-parse" "FETCH_HEAD"]))
@@ -87,7 +117,7 @@
         spec (assoc (:execution settings) :worker (:worker defaults))]
     (record! :stage "Checking out PR")
     (when-not (and (.mkdir dir) (.mkdir (io/file dir "reports")))
-      (throw (ex-info "Cannot create job directory." {})))
+      (checkout-error "Cannot create job or reports directory in workdir."))
     (record! :managed true)
     (checkout! source token job)
     (reduce (fn [checks kind]
@@ -127,8 +157,8 @@
                                              (get-in settings [:review :max-suggestions]))]
               (save! queue (merge @progress analysis {:status "ready" :stage nil :finished (System/currentTimeMillis)}))))))
       (catch Exception e
-        (record! :status "failed" :finished (System/currentTimeMillis) :error (or (::reviewer/reason (ex-data e))
-                                            (str (:stage @progress) " failed.")))))))
+        (record! :status "failed" :finished (System/currentTimeMillis)
+                 :error (or (::reviewer/reason (ex-data e)) (str (:stage @progress) " failed.")))))))
 
 (defn- submit! [{:keys [^ExecutorService worker] :as queue} job]
   (.execute worker ^Runnable #(process! queue job))

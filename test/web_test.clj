@@ -50,10 +50,10 @@
         original (assoc (select-keys defaults [:profiles :analysis :execution :retention :review]) :local true)]
     (try
       (let [address (.getAddress (.getAddress ^HttpServer (:server app)))
-            host (System/getenv "REVIEWLAB_BIND")]
+            host (get-in defaults [:web :host])]
         (if (= "0.0.0.0" host)
           (is (.isAnyLocalAddress address))
-          (is (= (InetAddress/getByName (or host "127.0.0.1")) address))))
+          (is (= (InetAddress/getByName host) address))))
       (with-open [client (HttpClient/newHttpClient)]
         (let [post #(request client url %1 url %2)]
           (doseq [path ["/" "/style.css" "/app.js"]]

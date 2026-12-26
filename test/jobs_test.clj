@@ -18,12 +18,13 @@
       (try (test)
            (finally (doseq [file (reverse (file-seq *root*))] (io/delete-file file)))))))
 
-(deftest pinned-checkout
+(defn- verify-checkout [format]
   (let [git! @#'jobs/git!
-        source (io/file *root* "source")
-        dir (io/file *root* "job")]
+        source (io/file *root* (str "source-" format))
+        dir (io/file *root* (str "job-" format))
+        bundle (str *root* "/" format ".bundle")]
     (.mkdir source)
-    (git! source nil ["init" "--quiet" "--template="])
+    (git! source nil ["init" "--quiet" "--template=" (str "--object-format=" format)])
     (spit (io/file source "app.clj") ";;TODO")
     (git! source nil ["add" "app.clj"])
     (git! source nil ["-c" "user.name=test" "-c" "user.email=test@example.org" "commit" "-qm" "test"])
@@ -33,16 +34,28 @@
                                 (if token
                                   (do
                                     (is (= ["https://github.com/org/repo.git" "refs/pull/7/head"] (take-last 2 args)))
-                                    (git! target nil ["bundle" "unbundle" (str *root* "/test.bundle")])
+                                    (git! target nil ["bundle" "unbundle" bundle])
                                     (spit (io/file target ".git/FETCH_HEAD") (str head "\n")))
                                   (git! target nil args)))]
-        (git! source nil ["bundle" "create" (str *root* "/test.bundle") "HEAD"])
+        (git! source nil ["bundle" "create" bundle "HEAD"])
         (jobs/checkout! dir "secret" job)
         (is (= ";;TODO" (slurp (io/file dir "app.clj"))))
         (is (= head (git! dir nil ["rev-parse" "HEAD"])))
         (is (not (.contains (slurp (io/file dir ".git/config")) "secret")))
-        (is (thrown? clojure.lang.ExceptionInfo
-                     (jobs/checkout! (io/file *root* "changed") "secret" (assoc job :head (apply str (repeat 40 "a"))))))))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Changed revision"
+                              (jobs/checkout! (io/file *root* (str "changed-" format)) "secret"
+                                              (assoc job :head (apply str (repeat (count head) "a"))))))))))
+
+(deftest pinned-checkout
+  (doseq [format ["sha1" "sha256"]] (verify-checkout format)))
+
+(deftest checkout-diagnostics
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid PR head"
+                        (jobs/checkout! (io/file *root* "invalid") "secret" {:head "abc"})))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"git rev-parse .exit 128.*Git command failed"
+                        (#'jobs/git! *root* nil ["rev-parse" "--verify" "secret"])))
+  (is (= "Check repository access and GitHub token Contents: read permission."
+         (#'jobs/git-reason "remote: Authentication failed. Authorization: Basic secret"))))
 
 (deftest report-lifetime
   (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})

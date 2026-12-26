@@ -83,7 +83,7 @@
       (.write (.getResponseBody exchange) data))))
 
 (defn start [defaults token port]
-  (let [host (or (System/getenv "REVIEWLAB_BIND") "127.0.0.1")
+  (let [host (get-in defaults [:web :host])
         db (config/open-db defaults)]
     (try
       (let [server (HttpServer/create (InetSocketAddress. host (int port)) 0)
@@ -105,11 +105,7 @@
   (.close db))
 
 (defn -main [& _]
-  (let [app (start (config/load-config) (System/getenv "GITHUB_TOKEN") 8080)
-        address (.getAddress ^HttpServer (:server app))]
+  (let [defaults (config/load-config)
+        app (start defaults (System/getenv "GITHUB_TOKEN") (get-in defaults [:web :port]))]
     (.addShutdownHook (Runtime/getRuntime) (Thread. #(stop app)))
-    (println "Reviewlab" (:url app) "listening on" (str address))
-    (when (and (.isLoopbackAddress (.getAddress address)) (.exists (io/file "/.dockerenv")))
-      (binding [*out* *err*]
-        (println "Docker cannot forward to loopback. Rebuild the dev container to apply REVIEWLAB_BIND=0.0.0.0.")))))
-(ns web)
+    (println "Reviewlab" (:url app) "listening on" (str (.getAddress ^HttpServer (:server app))))))

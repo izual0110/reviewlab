@@ -21,9 +21,10 @@ clojure -M -m reviewer https://github.com/owner/repo/pull/42
 From the project root, run `clojure -M:web` (JDK 21+) and open
 [http://127.0.0.1:8080](http://127.0.0.1:8080). Stop with Ctrl+C.
 
-The dev container sets `REVIEWLAB_BIND=0.0.0.0` and publishes port 8080 only
-on the host's `127.0.0.1`. Rebuild the container after changing port mappings.
-Outside the container, the server listens on `127.0.0.1` by default.
+The `:web` section of `config.edn` sets the listener to `0.0.0.0:8080` for Docker.
+The dev container publishes it only on the host's `127.0.0.1`. If you change the
+port, update both sides of `--publish` in `.devcontainer/devcontainer.json` and
+rebuild. For use outside Docker, set `:host` to `"127.0.0.1"` first.
 
 Use `127.0.0.1:8080` in the browser. The server rejects `localhost` and the
 container IP in the `Host` header with HTTP 403. To check the container's

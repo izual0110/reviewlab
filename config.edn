@@ -1,11 +1,12 @@
-{:workdir "./data/workdir"
+{:web {:host "0.0.0.0" :port 8080}
+ :workdir "./data/workdir"
  :storage {:path "./data/rocksdb"}
  :worker :local
  :profiles ["clojure"]
  :analysis {:tests {:enabled true}
             :lint {:enabled true}
-            :sast {:enabled false}
-            :dast {:enabled false}}
+            :sast {:enabled true}
+            :dast {:enabled true}}
  :execution {:profile "clojure" :timeout 300 :memory-mb 1024 :cpus 2}
  :retention {:source-days 1 :report-days 30}
  :review {:max-suggestions 5}}

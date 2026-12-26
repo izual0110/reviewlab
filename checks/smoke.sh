@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd /opt/project
-REVIEWLAB_BIND=127.0.0.1 clojure -M:web >/dev/null 2>&1 &
+clojure -M:web >/dev/null 2>&1 &
 app=$!
 trap 'kill "$app" 2>/dev/null || :; wait "$app" || :' EXIT
 
