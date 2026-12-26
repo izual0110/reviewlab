@@ -8,21 +8,44 @@
 (defn- only-keys? [m allowed]
   (and (map? m) (every? allowed (keys m))))
 
-(defn- check-settings [{:keys [analysis review] :or {analysis {} review {}} :as settings}]
-  (when-not (and (only-keys? settings #{:analysis :review})
-                 (only-keys? analysis #{:sast :dast})
-                 (every? #(or (= % {:enabled true}) (= % {:enabled false})) (vals analysis))
-                 (only-keys? review #{:max-suggestions})
-                 (or (empty? review) (pos-int? (:max-suggestions review))))
-    (throw (ex-info "Invalid analysis or review settings." {})))
+(defn- in-range? [n low high]
+  (and (integer? n) (<= low n high)))
+
+(defn- check-settings [profiles settings]
+  (when-not (and (only-keys? settings #{:analysis :execution :retention :review})
+                 (every? map? (vals settings)))
+    (throw (ex-info "Invalid settings sections." {})))
+  (doseq [[section options] settings
+          [k v] options]
+    (when-not (case section
+                :analysis (and (#{:tests :lint :sast :dast} k)
+                               (or (= v {:enabled true}) (= v {:enabled false})))
+                :execution (case k
+                             :profile (and (string? v) (some #{v} profiles))
+                             :timeout (in-range? v 1 3600)
+                             :memory-mb (in-range? v 256 4096)
+                             :cpus (in-range? v 1 4)
+                             false)
+                :retention (and (#{:source-days :report-days} k) (in-range? v 1 365))
+                :review (and (= k :max-suggestions) (in-range? v 1 9007199254740991)))
+      (throw (ex-info "Invalid setting." {:section section :key k}))))
   settings)
 
+(defn- nonblank? [s]
+  (and (string? s) (not (str/blank? s))))
+
 (defn load-config []
-  (let [{:keys [workdir storage] :as config} (edn/read-string (slurp "config.edn" :encoding "UTF-8"))]
-    (doseq [path [workdir (:path storage)]]
-      (when-not (and (string? path) (not (str/blank? path)))
-        (throw (ex-info "Expected workdir and storage.path in config.edn." {}))))
-    (check-settings (dissoc config :workdir :storage))
+  (let [{:keys [workdir storage worker profiles] :as config}
+        (edn/read-string (slurp "config.edn" :encoding "UTF-8"))]
+    (when-not (and (nonblank? workdir) (only-keys? storage #{:path}) (nonblank? (:path storage)))
+      (throw (ex-info "Expected workdir and storage.path in config.edn." {})))
+    (doseq [items (if (= :local worker) [profiles] [worker profiles])]
+      (when-not (and (vector? items) (seq items) (every? nonblank? items))
+        (throw (ex-info "Invalid worker or profiles in config.edn." {}))))
+    (check-settings profiles (dissoc config :workdir :storage :worker :profiles))
+    (when-not (and (= 4 (count (:analysis config))) (= 4 (count (:execution config)))
+                   (= 2 (count (:retention config))) (:max-suggestions (:review config)))
+      (throw (ex-info "Missing defaults in config.edn." {})))
     config))
 
 (defn open-db [{:keys [workdir storage]}]
@@ -37,11 +60,15 @@
 (defn- repo-key [repo]
   (.getBytes (str "config/github/" (str/lower-case repo)) StandardCharsets/UTF_8))
 
-(defn save! [^RocksDB db repo settings]
-  (.put db (repo-key repo) (.getBytes (pr-str (check-settings settings)) StandardCharsets/UTF_8)))
+(defn save!
+  ([db repo settings] (save! db (load-config) repo settings))
+  ([^RocksDB db defaults repo settings]
+   (check-settings (:profiles defaults) settings)
+   (.put db (repo-key repo) (.getBytes (pr-str settings) StandardCharsets/UTF_8))))
 
 (defn for-repo [^RocksDB db defaults repo]
   (if-let [data (.get db (repo-key repo))]
-    (merge-with merge defaults (check-settings (edn/read-string (String. ^bytes data StandardCharsets/UTF_8))))
+    (let [settings (edn/read-string (String. ^bytes data StandardCharsets/UTF_8))]
+      (merge-with merge defaults (check-settings (:profiles defaults) settings)))
     defaults))
 (ns config)

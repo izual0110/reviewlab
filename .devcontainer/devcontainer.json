@@ -3,8 +3,11 @@
   "build": { "dockerfile": "Dockerfile" },
   "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
+  "containerEnv": { "REVIEWLAB_BIND": "0.0.0.0" },
   "runArgs": [
+    "--publish=127.0.0.1:8080:8080",
     "--mount=type=bind,source=${localEnv:HOME}/.agents/skills,target=/root/.agents/skills,readonly"
   ],
+
   "shutdownAction": "stopContainer"
 }

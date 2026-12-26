@@ -1,0 +1,7 @@
+**
+!deps.edn
+!checks/
+checks/**
+!checks/scan.sh
+!checks/smoke.sh
+!checks/debug.yaml

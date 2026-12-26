@@ -3,7 +3,10 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str])
   (:import [java.net URI]
-           [java.net.http HttpClient HttpClient$Redirect HttpRequest HttpResponse$BodyHandlers]
+           [java.net.http HttpClient HttpClient$Redirect HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
+                      [java.nio.charset StandardCharsets]
+                      [java.security MessageDigest]
+                      [java.util HexFormat]
            [java.time Duration]))
 
 (defn replacement [line]
@@ -23,14 +26,26 @@
           (str/starts-with? row " ") (recur rows (inc line) (dec remaining) result)
           :else (recur rows line remaining result))))))
 
-(defn suggestions [{:keys [filename patch]}]
+(defn- findings [unused {:keys [filename patch]}]
   (for [[line text] (added-lines patch)
-        :let [fix (replacement text)]
-        :when fix]
-    {:path filename
-     :line line
-     :side "RIGHT"
-     :body (str "Add a space after the comment marker.\n\n```suggestion\n" fix "\n```")}))
+        :let [spacing (replacement text)
+              ;; Only rename a single simple argument at the exact column reported by clj-kondo.
+              [_ prefix arg rest] (re-matches #"([ \t]*\(defn-?\s+[\w!?-]+\s+\[)([a-zA-Z][\w!?-]*)(\].*)" text)
+              rename (and arg (not (str/includes? text "```"))
+                          (contains? unused [filename line (inc (count prefix))]))]
+        :when (or spacing rename)]
+    (cond-> {:path filename :line line :before text :after (or spacing (str prefix "_" arg rest))}
+      rename (assoc :rule "unused-binding"))))
+
+(defn- inline-comment [{:keys [path line after rule]}]
+  {:path path :line line :side "RIGHT"
+   :body (str (if (= "unused-binding" rule)
+                "Mark the unused argument with an underscore."
+                "Add a space after the comment marker.")
+              "\n\n```suggestion\n" after "\n```")})
+
+(defn suggestions [file]
+  (map inline-comment (findings #{} file)))
 
 (defn review [sha comments]
   (when (seq comments)
@@ -52,27 +67,31 @@
 (defn- fail [reason]
   (throw (ex-info reason {::reason reason})))
 
+(defn- request [token path]
+  (-> (HttpRequest/newBuilder (URI/create (str "https://api.github.com" path)))
+      (.timeout (Duration/ofSeconds 30))
+      (.header "Accept" "application/vnd.github+json")
+      (.header "Authorization" (str "Bearer " token))))
+
 (defn- get-json [token path]
-  (let [request (-> (HttpRequest/newBuilder (URI/create (str "https://api.github.com" path)))
-                    (.timeout (Duration/ofSeconds 30))
-                    (.header "Accept" "application/vnd.github+json")
-                    (.header "Authorization" (str "Bearer " token))
-                    (.build))
-        [status body] (send-request request)]
+  (let [[status body] (send-request (.build (request token path)))]
     (when-not (= 200 status)
       (fail (str "GitHub HTTP " status)))
     (json/read-str body :key-fn keyword)))
 
-(defn fetch-pr [args token]
+(defn parse-pr [url]
   (let [[_ owner repo number]
-        (when (= 1 (count args))
-          (re-matches #"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/?" (first args)))]
+        (when (string? url)
+          (re-matches #"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/?" url))]
     (when (or (nil? owner) (#{"." ".."} repo))
       (fail "Expected one GitHub pull request URL."))
+    {:repo (str owner "/" repo) :number number :path (str "/repos/" owner "/" repo "/pulls/" number)}))
+
+(defn fetch-pr [args token]
+  (let [{:keys [repo path]} (parse-pr (when (= 1 (count args)) (first args)))]
     (when (str/blank? token)
       (fail "GITHUB_TOKEN is required."))
-    (let [path (str "/repos/" owner "/" repo "/pulls/" number)
-          {:keys [state head base changed_files]} (get-json token path)]
+    (let [{:keys [state head base changed_files]} (get-json token path)]
       (when-not (= "open" state)
         (fail "Pull request is not open."))
       (when-not (and (nat-int? changed_files)
@@ -86,7 +105,53 @@
                         (range 1 (inc pages)))]
         (when-not (= changed_files (count files))
           (fail "File count changed. Run again."))
-        {:head (:sha head) :base (:sha base) :files files}))))
+        {:head (:sha head) :base (:sha base) :files files :path path :repo repo}))))
+
+(defn- existing-comments [token path head]
+  (loop [page 1, seen #{}]
+    (let [rows (get-json token (str path "/comments?per_page=100&page=" page))
+          matches (into seen (for [{:keys [original_commit_id original_line path side body]} rows
+                                   :when (= head original_commit_id)]
+                               {:path path :line original_line :side side :body body}))]
+      (if (= 100 (count rows)) (recur (inc page) matches) matches))))
+
+(defn analyze [token {:keys [path head base files checks]} limit]
+  (let [unused (set (for [check checks :when (= "lint" (:name check))
+                          {:keys [rule path line column]} (:findings check)
+                          :when (= "unused-binding" rule)]
+                      [path line column]))
+        eligible (filter #(and (not= "removed" (:status %))
+                               (re-find #"\.clj[sc]?$" (:filename %))) files)
+        missing (count (filter #(str/blank? (:patch %)) eligible))
+        all (mapcat #(findings unused %) (remove #(str/blank? (:patch %)) eligible))
+        unique (distinct all)
+        selected (take limit unique)
+        seen (when (seq selected) (existing-comments token path head))
+        pending (filterv #(not (contains? seen (inline-comment %))) selected)
+        ;; Bind confirmation to the exact PR revision and displayed changes.
+        data (.getBytes (json/write-str [path head base pending]) StandardCharsets/UTF_8)]
+    {:suggestions pending
+     :preview (.formatHex (HexFormat/of) (.digest (MessageDigest/getInstance "SHA-256") data))
+     :duplicate (+ (- (count all) (count unique)) (- (count selected) (count pending)))
+     :skipped (+ missing (- (count unique) (count selected)))}))
+
+(defn publish! [token {:keys [path head base]} {:keys [suggestions preview]} confirmation]
+  (when-not (and (seq suggestions) (= preview confirmation))
+    (fail "Suggestions changed. Analyze the pull request again."))
+  (let [current (get-json token path)]
+    (when-not (and (= "open" (:state current)) (= head (get-in current [:head :sha]))
+                   (= base (get-in current [:base :sha])))
+      (fail "Pull request changed. Analyze it again.")))
+  (let [payload (review head (map inline-comment suggestions))
+        post (-> (request token (str path "/reviews"))
+                 (.header "Content-Type" "application/json")
+                 (.POST (HttpRequest$BodyPublishers/ofString (json/write-str payload)))
+                 (.build))
+        [status] (try (send-request post)
+                      (catch Exception _
+                        (throw (ex-info "Publication outcome unknown." {::unknown true}))))]
+    (when-not (= 200 status) (fail (str "GitHub HTTP " status)))
+    (count suggestions)))
 
 (defn run [args token]
   (try

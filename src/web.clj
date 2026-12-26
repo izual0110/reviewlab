@@ -2,6 +2,7 @@
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
             [config :as config]
+            [jobs :as jobs]
             [reviewer :as reviewer])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
            [java.net InetSocketAddress]
@@ -20,21 +21,33 @@
     (response 400 {:error "Enter the repository as owner/repo."})
     (try
       (when (contains? body :settings)
-        (config/save! db repo settings))
-      (response 200 (select-keys (config/for-repo db defaults repo) [:analysis :review]))
+        (config/save! db defaults repo settings))
+      (response 200 (assoc (select-keys (config/for-repo db defaults repo) [:profiles :analysis :execution :retention :review])
+                           :local (= :local (:worker defaults))))
       (catch clojure.lang.ExceptionInfo _
         (response 400 {:error "Invalid repository settings."})))))
 
-(defn- pull-request [token url]
+(defn- api [{:keys [db defaults] :as queue} path {:keys [id url preview] :as body}]
   (try
-    (let [pr (reviewer/fetch-pr [(if (string? url) url "")] token)]
-      (response 200 (update pr :files #(mapv (fn [file] (select-keys file [:filename :status :additions :deletions])) %))))
-    (catch Exception e
+    (case path
+      "/api/settings" (settings db defaults body)
+      "/api/queue" (if (contains? body :url)
+                     (response 202 (jobs/enqueue! queue url))
+                     (response 200 {:jobs (jobs/history queue)}))
+      "/api/job" (if-let [job (jobs/lookup queue id)]
+                   (response 200 job)
+                   (response 404 {:error "Review not found."}))
+      "/api/report" (if-let [output (jobs/report queue id (:name body))]
+                      (response 200 {:output output})
+                      (response 404 {:error "Report not found or expired."}))
+      "/api/run" (response 202 (jobs/resume! queue id (:head body) (:run body)))
+      "/api/approve" (response 200 (jobs/approve! queue id preview)))
+    (catch clojure.lang.ExceptionInfo e
       (if-let [reason (::reviewer/reason (ex-data e))]
         (response 400 {:error reason})
-        (response 502 {:error "Could not fetch data from GitHub."})))))
+        (throw e)))))
 
-(defn- route [^HttpExchange exchange db defaults token]
+(defn- route [^HttpExchange exchange queue]
   (let [headers (.getRequestHeaders exchange)
         host (str "127.0.0.1:" (.getPort (.getLocalAddress exchange)))
         path (.getPath (.getRequestURI exchange))
@@ -43,7 +56,7 @@
     (cond
       (not= host (.getFirst headers "Host")) (response 403 {:error "Invalid host."})
       (and resource (= "GET" method)) [200 mime (slurp (io/resource resource) :encoding "UTF-8")]
-      (not (#{"/api/pr" "/api/settings"} path)) (response 404 {:error "Not found."})
+      (not (#{"/api/queue" "/api/job" "/api/report" "/api/run" "/api/approve" "/api/settings"} path)) (response 404 {:error "Not found."})
       (not= "POST" method) (response 405 {:error "Use the POST method."})
       (not= (str "http://" host) (.getFirst headers "Origin")) (response 403 {:error "Invalid request origin."})
       (not= "application/json" (.getFirst headers "Content-Type")) (response 415 {:error "Expected JSON."})
@@ -52,14 +65,13 @@
             body (when (< (alength data) 8193)
                    (try (json/read-str (String. data StandardCharsets/UTF_8) :key-fn keyword)
                         (catch Exception _ nil)))]
-        (cond
-          (not (map? body)) (response 400 {:error "Invalid request."})
-          (= path "/api/pr") (pull-request token (:url body))
-          :else (settings db defaults body))))))
+        (if (map? body)
+          (api queue path body)
+          (response 400 {:error "Invalid request."}))))))
 
-(defn- serve [^HttpExchange exchange db defaults token]
+(defn- serve [^HttpExchange exchange queue]
   (with-open [exchange exchange]
-    (let [[status mime content] (try (route exchange db defaults token)
+    (let [[status mime content] (try (route exchange queue)
                                      (catch Exception _ (response 500 {:error "Internal server error."})))
           data (.getBytes ^String content StandardCharsets/UTF_8)]
       (doto (.getResponseHeaders exchange)
@@ -71,25 +83,33 @@
       (.write (.getResponseBody exchange) data))))
 
 (defn start [defaults token port]
-  (let [db (config/open-db defaults)]
+  (let [host (or (System/getenv "REVIEWLAB_BIND") "127.0.0.1")
+        db (config/open-db defaults)]
     (try
-      (let [server (HttpServer/create (InetSocketAddress. "127.0.0.1" (int port)) 0)]
-        (.createContext server "/" (reify HttpHandler (handle [_ exchange] (serve exchange db defaults token))))
+      (let [server (HttpServer/create (InetSocketAddress. host (int port)) 0)
+            queue (jobs/start db defaults token)]
+        (.createContext server "/" (reify HttpHandler (handle [_ exchange] (serve exchange queue))))
         (.setExecutor server (Executors/newFixedThreadPool 4))
         (.start server)
-        {:server server :db db :url (str "http://127.0.0.1:" (.getPort (.getAddress server)))})
+        {:server server :worker (:worker queue) :db db :url (str "http://127.0.0.1:" (.getPort (.getAddress server)))})
       (catch Exception e
         (.close db)
         (throw e)))))
 
-(defn stop [{:keys [^HttpServer server db]}]
+(defn stop [{:keys [^HttpServer server db ^ExecutorService worker]}]
   (.stop server 1)
   (with-open [pool ^ExecutorService (.getExecutor server)]
+    (.shutdownNow pool))
+  (with-open [pool worker]
     (.shutdownNow pool))
   (.close db))
 
 (defn -main [& _]
-  (let [app (start (config/load-config) (System/getenv "GITHUB_TOKEN") 8080)]
+  (let [app (start (config/load-config) (System/getenv "GITHUB_TOKEN") 8080)
+        address (.getAddress ^HttpServer (:server app))]
     (.addShutdownHook (Runtime/getRuntime) (Thread. #(stop app)))
-    (println "Reviewlab" (:url app))))
+    (println "Reviewlab" (:url app) "listening on" (str address))
+    (when (and (.isLoopbackAddress (.getAddress address)) (.exists (io/file "/.dockerenv")))
+      (binding [*out* *err*]
+        (println "Docker cannot forward to loopback. Rebuild the dev container to apply REVIEWLAB_BIND=0.0.0.0.")))))
 (ns web)

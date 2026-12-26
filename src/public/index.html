@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pull request · Reviewlab</title>
+  <title>Review queue · Reviewlab</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
   <header>
     <div class="wrap bar">
-      <a class="brand" href="#pr" aria-label="Reviewlab — Pull request">
+      <a class="brand" href="#pr" aria-label="Reviewlab — Review queue">
         <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
           <rect width="36" height="36" rx="11" fill="#08766a"/>
           <path d="M7 13 18 7l11 6-11 6z" fill="#83efd1"/>
@@ -19,7 +19,7 @@
       </a>
       <nav aria-label="Main navigation">
         <a href="#pr" aria-current="page">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 8v8m12 0V9q0-4-4-4h-2m3-3-3 3 3 3"/></svg>Pull request
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 8v8m12 0V9q0-4-4-4h-2m3-3-3 3 3 3"/></svg>Queue
         </a>
         <a href="#settings">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>Settings
@@ -31,8 +31,7 @@
   <main class="wrap">
     <noscript>Enable JavaScript to use Reviewlab.</noscript>
     <section id="pr" aria-labelledby="pr-title">
-      <h1 id="pr-title" tabindex="-1">Pull request</h1>
-      <p>See which files changed and how many lines were added or removed.</p>
+      <h1 id="pr-title" tabindex="-1">Review queue</h1>
       <form id="lookup" class="card search">
         <label for="url">Pull request URL</label>
         <div class="row">
@@ -40,17 +39,22 @@
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 14 4-4m-5 1-2 2a4 4 0 0 0 6 6l3-3a4 4 0 0 0 0-6m-1 3 2-2a4 4 0 0 0-6-6L8 8a4 4 0 0 0 0 6"/></svg>
             <input id="url" type="url" required placeholder="https://github.com/owner/repo/pull/123" spellcheck="false" autocapitalize="none" aria-describedby="pr-error">
           </div>
-          <button>Show files <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
+          <button><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16M12 4v16"/></svg>Add to queue</button>
         </div>
         <p class="error" id="pr-error" role="alert"></p>
       </form>
-      <div class="card results">
-        <div class="summary">
-          <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7V5q0-2 2-2h5l3 3h8q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7Zm0 3h20"/></svg>Files <span id="count">0</span></h2>
-          <div id="totals" class="stats"></div>
-        </div>
-        <div id="branches" hidden><code id="base"></code> ← <code id="head"></code></div>
-        <div id="empty">
+      <p id="queue-error" class="error" role="alert"></p>
+      <div class="workspace">
+        <aside class="card" aria-label="Job history">
+          <div class="summary">
+            <h2>History <span class="badge" id="job-count">0</span></h2>
+            <button id="refresh" type="button">Refresh</button>
+          </div>
+          <div id="jobs"></div>
+        </aside>
+        <article class="card" aria-label="Selected review">
+          <p id="pr-status" role="status">Loading reviews…</p>
+          <div id="empty" hidden>
           <svg width="192" height="124" viewBox="0 0 192 124" fill="none" aria-hidden="true">
             <ellipse cx="96" cy="64" rx="84" ry="49" fill="#f0f8f6"/>
             <g stroke="#a1ccc3" stroke-width="1.6" stroke-linecap="round">
@@ -66,12 +70,52 @@
             <circle cx="132" cy="87" r="17" fill="#08766a" stroke="white" stroke-width="3"/>
             <path d="M126 87h12m-6-6v12" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
           </svg>
-          <h3>Changes will appear here</h3>
-          <p>Paste a GitHub pull request URL and select Show files.</p>
-        </div>
-        <ul id="files"></ul>
+            <h3>No reviews yet</h3>
+            <p>Add a GitHub pull request to start a review.</p>
+          </div>
+          <div id="detail" hidden>
+            <div class="summary"><h2 id="job-title"></h2><span id="state" class="badge"></span></div>
+            <div class="metadata">
+              <div id="job-url"></div>
+              <div id="branches"></div>
+              <div id="applied"></div>
+              <p id="expiry"></p>
+              <p id="progress" role="status"></p>
+              <p id="job-error" class="error" role="alert"></p>
+            </div>
+            <div id="local-checks" hidden>
+              <h3>Run only code you trust</h3>
+              <p id="local-risk">Local checks run PR code with the server user's permissions, including filesystem and network access. Only run checks if you trust this exact commit.</p>
+              <p>Head SHA: <code id="local-head"></code></p>
+              <p>Skip checks to review the diff only. Neither choice publishes suggestions.</p>
+              <div class="actions">
+                <button id="run" type="button">Run local checks</button>
+                <button id="skip" type="button">Skip checks</button>
+              </div>
+              <p id="run-error" class="error" role="alert"></p>
+            </div>
+            <section id="check-panel">
+              <div class="summary"><h3>Checks</h3></div>
+              <div id="checks"></div>
+            </section>
+            <section id="analysis">
+              <div class="summary">
+                <h3>Suggestions <span class="badge" id="suggestion-count"></span></h3>
+                <button id="approve" type="button" hidden>Approve</button>
+              </div>
+              <p id="review-status"></p>
+              <ul id="suggestions"></ul>
+            </section>
+            <section id="file-panel">
+              <div class="summary">
+                <h3>Files <span id="count" class="badge"></span></h3>
+                <div id="totals"></div>
+              </div>
+              <ul id="files"></ul>
+            </section>
+          </div>
+        </article>
       </div>
-      <p id="pr-status" class="sr" role="status"></p>
     </section>
     <section id="settings" aria-labelledby="settings-title" hidden>
       <h1 id="settings-title" tabindex="-1">Settings</h1>
@@ -85,16 +129,39 @@
       </form>
       <form id="preferences" class="card" hidden>
         <h2>Repository <code id="target"></code></h2>
-        <p>SAST and DAST are not available yet. You can save your preferences, but no scans will run.</p>
-        <label class="option">Static analysis (SAST)<input id="sast" type="checkbox" role="switch"></label>
-        <label class="option">Dynamic analysis (DAST)<input id="dast" type="checkbox" role="switch"></label>
-        <label class="option">Maximum suggestions<input id="limit" type="number" min="1" step="1" required></label>
+        <div class="settings-grid">
+          <section>
+            <h3>Analysis</h3>
+            <label class="option">Tests<input id="tests" type="checkbox" role="switch"></label>
+            <label class="option">Lint<input id="lint" type="checkbox" role="switch"></label>
+            <label class="option">Static analysis (SAST)<input id="sast" type="checkbox" role="switch"></label>
+            <label class="option">Dynamic analysis (DAST)<input id="dast" type="checkbox" role="switch"></label>
+            <p><span id="check-mode">Checks require a configured worker.</span> DAST checks response headers on a temporary local app.</p>
+          </section>
+          <section>
+            <h3>Execution</h3>
+            <label class="option">Profile<select id="profile" required></select></label>
+            <label class="option">Timeout (seconds)<input id="timeout" type="number" min="1" max="3600" step="1" value="300" required></label>
+            <label class="option">Memory (MiB)<input id="memory-mb" type="number" min="256" max="4096" step="1" value="1024" required></label>
+            <label class="option">CPUs<input id="cpus" type="number" min="1" max="4" step="1" value="2" required></label>
+          </section>
+          <section>
+            <h3>Retention</h3>
+            <label class="option">Source (days)<input id="source-days" type="number" min="1" max="365" step="1" value="1" required></label>
+            <label class="option">Reports (days)<input id="report-days" type="number" min="1" max="365" step="1" value="30" required></label>
+          </section>
+          <section>
+            <h3>Review</h3>
+            <label class="option">Maximum suggestions<input id="limit" type="number" min="1" max="9007199254740991" step="1" required></label>
+            <p>Manual approval is required before publishing suggestions.</p>
+          </section>
+        </div>
         <div class="actions"><button>Save changes</button><button type="button" id="reset">Restore defaults</button></div>
       </form>
       <p id="settings-status" role="status"></p>
       <p class="error" id="settings-error" role="alert"></p>
     </section>
-    <footer>Reviewlab does not post comments on GitHub.</footer>
+    <footer>Reviewlab posts suggestions only after you confirm. It never applies changes.</footer>
   </main>
 </body>
 </html>

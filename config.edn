@@ -1,5 +1,11 @@
 {:workdir "./data/workdir"
  :storage {:path "./data/rocksdb"}
- :analysis {:sast {:enabled false}
+ :worker :local
+ :profiles ["clojure"]
+ :analysis {:tests {:enabled true}
+            :lint {:enabled true}
+            :sast {:enabled false}
             :dast {:enabled false}}
+ :execution {:profile "clojure" :timeout 300 :memory-mb 1024 :cpus 2}
+ :retention {:source-days 1 :report-days 30}
  :review {:max-suggestions 5}}
