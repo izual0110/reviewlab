@@ -1,4 +1,5 @@
 (ns web
+  (:gen-class)
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.tools.logging :as log]
@@ -23,8 +24,9 @@
     (try
       (when (contains? body :settings)
         (config/save! db defaults repo settings))
-      (response 200 (merge (select-keys (config/for-repo db defaults repo) [:profiles :analysis :execution :retention :review])
-                           (config/check-mode defaults)))
+      (response 200 (assoc (select-keys (config/for-repo db defaults repo)
+                                        [:analysis :execution :retention :review])
+                           :profiles (keys (:profiles defaults))))
       (catch clojure.lang.ExceptionInfo _
         (response 400 {:error "Invalid repository settings."})))))
 
@@ -50,7 +52,6 @@
       "/api/report" (if-let [output (jobs/report queue id (:name body))]
                       (response 200 {:output output})
                       (response 404 {:error "Report not found or expired."}))
-      "/api/run" (response 202 (jobs/resume! queue id (:head body) (:run body)))
       "/api/approve" (response 200 (jobs/approve! queue id preview)))
     (catch clojure.lang.ExceptionInfo e
       (if-let [reason (::reviewer/reason (ex-data e))]
@@ -66,7 +67,7 @@
     (cond
       (not= host (.getFirst headers "Host")) (response 403 {:error "Invalid host."})
       (and resource (= "GET" method)) [200 mime (slurp (io/resource resource) :encoding "UTF-8")]
-      (not (#{"/api/queue" "/api/job" "/api/report" "/api/run" "/api/approve" "/api/settings" "/api/repos"} path)) (response 404 {:error "Not found."})
+      (not (#{"/api/queue" "/api/job" "/api/report" "/api/approve" "/api/settings" "/api/repos"} path)) (response 404 {:error "Not found."})
       (not= "POST" method) (response 405 {:error "Use the POST method."})
       (not= (str "http://" host) (.getFirst headers "Origin")) (response 403 {:error "Invalid request origin."})
       (not= "application/json" (.getFirst headers "Content-Type")) (response 415 {:error "Expected JSON."})
@@ -95,10 +96,12 @@
       (.write (.getResponseBody exchange) data))))
 
 (defn start [defaults token port]
-  (let [host (get-in defaults [:web :host])
+  (let [address (InetSocketAddress. ^String (get-in defaults [:web :host]) (int port))
+        _ (when (or (.isUnresolved address) (.isAnyLocalAddress (.getAddress address)))
+            (throw (ex-info "Expected a specific web listener address." {})))
         db (config/open-db defaults)]
     (try
-      (let [server (HttpServer/create (InetSocketAddress. host (int port)) 0)
+      (let [server (HttpServer/create address 0)
             queue (jobs/start db defaults token)]
         (.createContext server "/" (reify HttpHandler (handle [_ exchange] (serve exchange queue))))
         (.setExecutor server (Executors/newFixedThreadPool 4))
@@ -117,8 +120,10 @@
   (.close db))
 
 (defn -main [& _]
-  (let [defaults (config/load-config)
-        app (start defaults (System/getenv "GITHUB_TOKEN") (get-in defaults [:web :port]))]
+  (let [defaults (config/web-config (config/load-config) (System/getenv))
+        port (get-in defaults [:web :port])
+        app (try (start defaults (System/getenv "GITHUB_TOKEN") port)
+                 (catch java.net.BindException e
+                   (throw (ex-info (str "Cannot bind port " port ". Check the listener or set REVIEWLAB_PORT.") {} e))))]
     (.addShutdownHook (Runtime/getRuntime) (Thread. #(stop app)))
-    (log/infof "Reviewlab %s listening on %s worker=%s" (:url app) (.getAddress ^HttpServer (:server app))
-               (case (:worker defaults) :podman "podman" :local "local" "external"))))
+    (log/infof "Reviewlab %s listening on %s" (:url app) (.getAddress ^HttpServer (:server app)))))

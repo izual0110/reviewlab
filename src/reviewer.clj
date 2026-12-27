@@ -1,5 +1,4 @@
 (ns reviewer
-  (:gen-class)
   (:require [clojure.data.json :as json]
             [clojure.string :as str])
   (:import [java.net URI]
@@ -94,8 +93,8 @@
       (fail "Expected one GitHub pull request URL."))
     {:repo (str owner "/" repo) :number number :path (str "/repos/" owner "/" repo "/pulls/" number)}))
 
-(defn fetch-pr [args token]
-  (let [{:keys [repo path]} (parse-pr (when (= 1 (count args)) (first args)))]
+(defn fetch-pr [url token]
+  (let [{:keys [repo path]} (parse-pr url)]
     (when (str/blank? token)
       (fail "GITHUB_TOKEN is required."))
     (let [{:keys [state head base changed_files]} (get-json token path)]
@@ -159,16 +158,3 @@
                         (throw (ex-info "Publication outcome unknown." {::unknown true}))))]
     (when-not (= 200 status) (fail (str "GitHub HTTP " status)))
     (count suggestions)))
-
-(defn run [args token]
-  (try
-    (let [{:keys [files]} (fetch-pr args token)]
-      (println (str "files=" (count files)))
-      0)
-    (catch Exception e
-      (binding [*out* *err*]
-        (println "published=0 duplicate=0 skipped=0" (or (::reason (ex-data e)) "GitHub request failed.")))
-      1)))
-
-(defn -main [& args]
-  (System/exit (run args (System/getenv "GITHUB_TOKEN"))))

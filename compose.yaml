@@ -1,0 +1,37 @@
+services:
+  # Compose builds the image. Only Reviewlab starts check containers.
+  checks:
+    build:
+      context: .
+      target: checks
+    image: reviewlab-checks:local
+    pull_policy: never
+    scale: 0
+
+  web:
+    build:
+      context: .
+      target: web
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    # Only the entrypoint needs these to switch to the web user and socket group.
+    cap_add: [SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    environment:
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?Set GITHUB_TOKEN before deployment}
+    ports:
+      - "127.0.0.1:8090:8090"
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,mode=1777
+    volumes:
+      - reviewlab-data:/app/data
+      # Docker API access grants host control. Use a dedicated Linux VM only.
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+
+volumes:
+  reviewlab-data:

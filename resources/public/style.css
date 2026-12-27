@@ -71,9 +71,6 @@ button { color: var(--accent); font-weight: 600; }
 #branches, .rule, .name { font: .875rem/1.5 ui-monospace, monospace; }
 #branches, #applied, .message, [role=alert], code, .name { white-space: pre-wrap; unicode-bidi: isolate; }
 #detail section, .settings-grid section { margin-top: 1.25rem; }
-#local-checks { border-left: 3px solid #c47810; padding-left: 1rem; }
-#local-checks p:not([role=alert]) { color: inherit; }
-#local-checks #run { background: #a02239; }
 #checks > *, li { padding: .625rem 0; border-bottom: 1px solid var(--line); }
 .check { color: inherit; }
 .check-name { font-weight: 600; }

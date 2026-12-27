@@ -49,17 +49,6 @@
               <div id="branches"></div>
               <div id="applied"></div>
             </details>
-            <section id="local-checks" hidden>
-              <h3>Run only code you trust</h3>
-              <p id="local-risk">Local checks run PR code with the server user's permissions, including filesystem and network access. Only run checks if you trust this exact commit.</p>
-              <p>Head SHA: <code id="local-head"></code></p>
-              <p>Skip checks to review the diff only. Neither choice publishes suggestions.</p>
-              <div class="actions">
-                <button id="run" type="button">Run local checks</button>
-                <button id="skip" type="button">Skip checks</button>
-              </div>
-              <p id="run-error" role="alert"></p>
-            </section>
             <section id="check-panel">
               <h3>Checks</h3>
               <div id="checks"></div>
@@ -104,8 +93,8 @@
             <label><input id="lint" type="checkbox">Lint</label>
             <label><input id="sast" type="checkbox">Static analysis (SAST)</label>
             <label><input id="dast" type="checkbox">Dynamic analysis (DAST)</label>
-            <p id="check-mode"></p>
-            <p>DAST checks HTTP headers on a temporary local app.</p>
+            <p>Docker runs each check in a separate container without external network access.</p>
+            <p>DAST checks HTTP headers on a temporary app.</p>
           </section>
           <section>
             <h3>Execution</h3>
@@ -116,7 +105,6 @@
           </section>
           <section>
             <h3>Retention</h3>
-            <label>Source (days)<input id="source-days" type="number" min="1" max="365" value="1" required></label>
             <label>Reports (days)<input id="report-days" type="number" min="1" max="365" value="30" required></label>
           </section>
           <section>

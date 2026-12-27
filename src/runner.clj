@@ -1,17 +1,15 @@
 (ns runner
-  (:require [clojure.data.json :as json]
-            [clojure.tools.logging :as log]
-            [worker :as worker])
-  (:import [java.io File InputStream]
+  (:require [clojure.string :as str]
+            [clojure.tools.logging :as log])
+  (:import [java.io File InputStream OutputStream]
            [java.lang ProcessBuilder$Redirect]
            [java.nio ByteBuffer]
-           [java.nio.charset StandardCharsets]
+           [java.nio.charset CodingErrorAction StandardCharsets]
            [java.util.concurrent TimeUnit]))
 
-(defn- archive ^ProcessBuilder [^File dir]
-  ;; Pin the repository: a missing checkout must not archive a parent repository.
-  (let [git (ProcessBuilder. ["git" "--git-dir=.git" "-c" "core.hooksPath=/dev/null"
-                              "archive" "--format=tar" "HEAD"])]
+(defn- archive ^ProcessBuilder [^File dir head]
+  (let [git (ProcessBuilder. ["git" "--git-dir=." "-c" "core.hooksPath=/dev/null"
+                              "archive" "--format=tar" head])]
     (doto (.environment git)
       (.clear)
       (.putAll {"PATH" "/usr/bin:/bin" "GIT_CONFIG_NOSYSTEM" "1"
@@ -21,92 +19,94 @@
       (.directory dir)
       (.redirectError ProcessBuilder$Redirect/DISCARD))))
 
-(def ^:private podman-worker ["clojure" "-M:worker" "podman-rootless"])
+(defn- check-spec [profiles {:keys [name profile timeout memory-mb cpus]}]
+  (when (and (#{"tests" "lint" "sast" "dast"} name)
+             (string? profile) (not (empty? profile))
+             (integer? timeout) (<= 1 timeout 3600)
+             (integer? memory-mb) (<= 256 memory-mb 4096)
+             (integer? cpus) (<= 1 cpus 4))
+    (let [{:keys [image command] limit :timeout :as spec} (get-in profiles [profile (keyword name)])]
+      (when (and (string? image) (seq image) (vector? command) (seq command)
+                 (every? string? command) (seq (first command)) (pos-int? limit))
+        (assoc spec :timeout (min timeout limit) :memory-mb memory-mb :cpus cpus)))))
 
-(defn- launch [argv]
-  (let [builder (ProcessBuilder. ^java.util.List argv)]
-    (.retainAll (.keySet (.environment builder))
-                (cond-> ["PATH" "HOME" "JAVA_HOME" "SSH_AUTH_SOCK" "LANG"]
-                  (= argv podman-worker) (conj "LOG_LEVEL")))
-    (.redirectError builder (if (= argv podman-worker) ProcessBuilder$Redirect/INHERIT ProcessBuilder$Redirect/DISCARD))
-    (.start builder)))
+(defn- docker-process ^ProcessBuilder [args]
+  (let [builder (ProcessBuilder. ^java.util.List (into ["docker"] args))]
+    (.retainAll (.keySet (.environment builder)) ["PATH" "HOME" "LANG"])
+    builder))
 
-(defn- response [^InputStream in expected]
-  ;; Each byte of output can expand to six bytes in JSON (e.g. \u0000).
-  (let [limit (+ (* 6 65536) 1024)
-        ^bytes data (with-open [stream in] (.readNBytes stream (inc limit)))]
-    (when (<= (alength data) limit)
-      (let [line (.strip (str (.decode (.newDecoder StandardCharsets/UTF_8) (ByteBuffer/wrap data))))
-            fields (atom #{"name" "status" "duration" "output"})
-            {:keys [name status output duration] :as result}
-            (json/read-str line :extra-data-fn json/on-extra-throw
-                           :key-fn (fn [k]
-                                     (when-not (@fields k)
-                                       (throw (ex-info "Invalid result field" {})))
-                                     (swap! fields disj k)
-                                     (keyword k)))]
-        (when (and (map? result) (= expected name)
-                   (#{"passed" "failed" "timeout" "unavailable"} status)
-                   (nat-int? duration) (string? output)
-                   (<= (alength (.getBytes ^String output StandardCharsets/UTF_8)) 65536))
-          result)))))
+(defn- container ^ProcessBuilder [id {:keys [image command memory-mb cpus]}]
+  ;; Docker can inject proxies from the client's config even without -e.
+  (let [proxies ["HTTP_PROXY" "HTTPS_PROXY" "FTP_PROXY" "ALL_PROXY" "NO_PROXY"
+                 "http_proxy" "https_proxy" "ftp_proxy" "all_proxy" "no_proxy"]]
+    (docker-process (concat ["run" "--rm" "--name" id "--pull=never" "--interactive"
+                           "--log-driver=none" "--network=none" "--read-only" "--user=65534:65534"
+                           "--cap-drop=ALL" "--security-opt=no-new-privileges"
+                           "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777" "--env=HOME=/tmp"
+                           (str "--cpus=" cpus) "--pids-limit=128"
+                           (str "--memory=" memory-mb "m") (str "--memory-swap=" memory-mb "m")]
+                          (map #(str "--env=" % "=") proxies)
+                          ["--entrypoint=/bin/sh" "--" image "-c"
+                           "mkdir /tmp/work && cd /tmp/work && tar -xf - && cat >/dev/null || exit 125; exec \"$@\" </dev/null"
+                           "check"] command))))
 
-(defn- stop [^Process process]
-  ;; Process.destroy closes stdin synchronously and can block behind a pipe writer.
-  (when (.isAlive process)
-    (.destroy (.toHandle process))
-    (try
-      (.waitFor process 4 TimeUnit/SECONDS)
-      (finally (when (.isAlive process) (.destroyForcibly (.toHandle process)))))))
+(defn- output [^InputStream stream]
+  (with-open [in stream]
+    (let [prefix (.readNBytes in 65537)
+          decoder (doto (.newDecoder StandardCharsets/UTF_8)
+                    (.onMalformedInput CodingErrorAction/REPLACE)
+                    (.replaceWith "?"))]
+      (.transferTo in (OutputStream/nullOutputStream))
+      [(str (.decode decoder (ByteBuffer/wrap prefix 0 (min 65536 (alength prefix)))))
+       (> (alength prefix) 65536)])))
 
-(defn- exchange [dir ^Process run ^bytes header name left error]
-  (let [git (.start (archive dir))]
+(defn cleanup! [& ids]
+  (try
+    (let [rm (.start (doto (docker-process (into ["rm" "--force"] ids))
+                       (.redirectOutput ProcessBuilder$Redirect/DISCARD)
+                       (.redirectError ProcessBuilder$Redirect/DISCARD)))]
+      (try
+        (.waitFor rm 3 TimeUnit/SECONDS)
+        (finally (when (.isAlive rm) (.destroyForcibly (.toHandle rm))))))
+    (catch java.io.IOException _ nil)))
+
+(defn- run-check [dir head id {:keys [timeout image] :as spec}]
+  (let [deadline (+ (System/nanoTime) (* timeout 1000000000))
+        left #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
+        [^Process git ^Process run] (ProcessBuilder/startPipeline [(archive dir head) (container id spec)])]
     (try
       (.close (.getOutputStream git))
-      (let [reply (future (response (.getInputStream run) name))
-            sent (future (with-open [out (.getOutputStream run)
-                                     in (.getInputStream git)]
-                           (.write out header)
-                           (.transferTo in out)))]
-        (cond
-          (not (.waitFor run (left) TimeUnit/MILLISECONDS)) (error "timeout")
-          (not (zero? (.exitValue run))) (error "unavailable")
-          (not (.waitFor git (left) TimeUnit/MILLISECONDS)) (error "timeout")
-          (not (zero? (.exitValue git))) (error "unavailable")
-          (nil? (deref sent (left) nil)) (error "timeout")
-          :else (or (deref reply (left) (error "timeout")) (error "unavailable"))))
-      (finally (when (.isAlive git) (.destroyForcibly (.toHandle git)))))))
+      (let [stdout (future (output (.getInputStream run)))
+            stderr (future (output (.getErrorStream run)))]
+        (if (and (.waitFor run (left) TimeUnit/MILLISECONDS)
+                 (.waitFor git (left) TimeUnit/MILLISECONDS))
+          (let [code (.exitValue run)
+                [text truncated?] (deref stdout (left) nil)
+                [diagnostic] (deref stderr (left) nil)]
+            (cond
+              (or (nil? text) (nil? diagnostic)) {:status "timeout"}
+              (or (not (zero? (.exitValue git))) (<= 125 code 127)
+                  (and (= 1 code) (str/starts-with? diagnostic "failed to connect to the docker API at ")))
+              (do (log/warnf "Check unavailable: image=%s exit=%d git=%d" image code (.exitValue git))
+                  {:status "unavailable"})
+              :else (cond-> {:status (if (zero? code) "passed" "failed") :output text}
+                      truncated? (assoc :truncated true)
+                      (seq diagnostic) (assoc :stderr diagnostic))))
+          {:status "timeout"}))
+      (finally
+        (when (.isAlive git) (.destroyForcibly (.toHandle git)))
+        (when (.isAlive run)
+          (.destroyForcibly (.toHandle run))
+          (cleanup! id))))))
 
-(defn- isolated-check!
-  "Send tracked HEAD files to a trusted worker, never the checkout path or local changes."
-  [dir name {:keys [worker profile timeout memory-mb cpus]}]
+(defn check! [dir name {:keys [profiles head job-id] :as request}]
   (let [start (System/nanoTime)
-        error (fn [status] {:name name :status status :output ""
-                            :duration (quot (- (System/nanoTime) start) 1000000)})]
-    (try
-      (when-not (and (instance? File dir) (vector? worker) (seq worker) (every? string? worker)
-                     (#{"tests" "lint" "sast" "dast"} name) (string? profile) (<= 1 (count profile) 4096)
-                     (integer? timeout) (<= 1 timeout 3600)
-                     (integer? memory-mb) (<= 256 memory-mb 4096)
-                     (integer? cpus) (<= 1 cpus 4))
-        (throw (ex-info "Invalid worker request" {})))
-      (let [header (.getBytes (str (json/write-str {:name name :profile profile :timeout timeout
-                                                     :memory-mb memory-mb :cpus cpus}) "\n")
-                              StandardCharsets/UTF_8)
-            deadline (+ start (* (+ timeout 8) 1000000000))
-            left #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
-        (when (> (alength header) 4097) (throw (ex-info "Header too large" {})))
-        (let [^Process run (launch worker)]
-          (try
-            (exchange dir run header name left error)
-            (finally (stop run)))))
-      (catch InterruptedException e (throw e))
-      (catch Exception e
-        (log/errorf "check=%s worker transport failed: %s" name (.getName (class e)))
-        (error "unavailable")))))
-
-(defn check! [dir name spec]
-  (case (:worker spec)
-    :local (worker/local-check! dir name spec)
-    :podman (isolated-check! dir name (assoc spec :worker podman-worker))
-    (isolated-check! dir name spec)))
+        result (try
+                 (if-let [spec (check-spec profiles (assoc request :name name))]
+                   (run-check dir head (str "reviewlab-" job-id "-" name) spec)
+                   {:status "unavailable"})
+                 (catch InterruptedException e (throw e))
+                 (catch Exception e
+                   (log/errorf "check=%s Docker launch failed: %s" name (.getName (class e)))
+                   {:status "unavailable"}))]
+    (merge {:name name :duration (quot (- (System/nanoTime) start) 1000000) :output ""} result)))

@@ -8,8 +8,6 @@
  :aliases
  {:web {:main-opts ["-m" "web"]
         :jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dreviewlab.log=reviewlab"]}
-  :worker {:main-opts ["-m" "worker"]
-             :jvm-opts ["-Dreviewlab.log=worker"]}
   :repl {:extra-paths ["test"]
          :extra-deps {nrepl/nrepl       {:mvn/version "1.8.0"}
                       cider/cider-nrepl {:mvn/version "0.65.1"}}

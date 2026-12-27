@@ -2,28 +2,27 @@
 
 Reviewlab queues an open GitHub PR, checks a specific revision, previews fixes and publishes one GitHub `COMMENT` review **only after manual confirmation**. It never applies fixes, commits, approves the PR or merges it.
 
-This specification describes the current working tree. The original CLI-only proposal is superseded: the **web UI** owns the review workflow. See [README](../README.md) for setup and [worker images](../checks/README.md) for build instructions.
+This specification defines the target deployment and review workflow. The **web UI** owns the review workflow. See [README](../README.md) for setup and build instructions.
 
 ## Status at a glance
 
-| Area | Implemented | Missing or not yet verified |
+| Area | Required behavior | Missing or not yet verified |
 | --- | --- | --- |
 | Web UI | Queue, history, live progress, changed files, check logs, findings, before/after suggestions, settings | No per-suggestion selection. Browser workflow still needs an end-to-end check. |
-| CLI | Validates input, reads PR metadata and files, prints `files=N` | No analysis, publication or success counters from the CLI. |
 | GitHub | Pagination, duplicate filtering, revision checks, one inline review | Publication tested with stubbed responses, not confirmed on a disposable GitHub PR. |
-| Checkout | Fetch the PR ref, verify the head, detach at the exact SHA-1 or SHA-256 commit | Both formats tested locally. Verify the GitHub SHA-256 checkout after the fix. No submodules or Git LFS objects. |
-| Storage | RocksDB queue, settings and results; source and raw reports on disk; expiration | No expiration of RocksDB history. No automatic cleanup of legacy layouts. |
-| Local checks | Direct execution for trusted revisions, timeout, bounded logs, optional diff-only flow | No isolation, per-check CPU or memory enforcement. The dev container includes `clj-kondo` and `semgrep`. |
-| Isolated checks | Rootless Podman by default, optional Docker worker and SSH transport | Nested Podman shares the outer memory limit; no per-check cgroup. Verify each runtime separately. |
+| Git | Bare fetch, verify the head, stream an archive per check | Verify both Git object formats. No submodules or Git LFS objects. |
+| Storage | RocksDB queue, settings and results; expiring reports on disk | No expiration of RocksDB history. No automatic cleanup of legacy layouts. |
+| Checks | Web starts disposable Docker containers directly | Verify real resource limits, stream separation and cleanup on the VM. |
 | Security checks | One example Semgrep rule and a passive HTTP smoke check | Not comprehensive SAST or DAST. No application-specific service stack or mock dependencies. |
 
 ## Interfaces and trust boundary
 
-- Web: `clojure -M:web`. `resources/config.edn` sets `:web {:host "0.0.0.0" :port 8080}`. Docker publishes `127.0.0.1:8080` on the host. Open `http://127.0.0.1:8080`, not `localhost`. The server checks `Host` and the API checks `Origin`; neither authenticates users. Do not expose the service to an untrusted network.
-- CLI: `clojure -M -m reviewer https://github.com/owner/repo/pull/42`. Success exits 0. Failure exits 1 and prints zero counts and a sanitized reason to stderr. This command does not open RocksDB, check out code or run checks.
+- Deploy from a trusted checkout with `docker compose build` and `docker compose up -d` on a dedicated, single-purpose Linux VM. Use the local rootful Docker Engine and Compose. Deny access to infrastructure, metadata endpoints and unrelated workloads outside the VM. Permit only necessary build and GitHub traffic. Do not store unrelated secrets on the VM.
+- Compose runs one persistent service, `web`, with Docker CLI and the host `/var/run/docker.sock`. **Socket access is equivalent to root on the VM**, even for a nonroot process. A compromised web service can control the daemon, read the token and review data, and bypass container restrictions. Checks share the VM kernel. Resource limits do not eliminate escape or denial-of-service risks.
+- Publish only `127.0.0.1:8090` by default. Access the UI through an [SSH tunnel](../README.md#deployment-on-a-dedicated-vm) at `http://127.0.0.1:8090`. SSH is not a check transport. Reject wildcard listeners. Validate `Host` and API `Origin`; neither authenticates users. Restrict access to trusted operators.
+- Development: `clojure -M:web` defaults to `http://127.0.0.1:8080`. Docker checks require Docker CLI, a local daemon and the prebuilt check image. The Dev Container has no Docker endpoint. It supports UI development and diff-only reviews, not Docker checks.
 - Input: one `https://github.com/{owner}/{repo}/pull/{number}` URL, optionally ending in `/`. The number matches `[1-9][0-9]*`. Reject credentials, ports, queries, fragments and invalid paths before requesting data.
-- GitHub: require a nonblank, repository-scoped `GITHUB_TOKEN`. PR reads need **Pull requests: read**, checkout needs **Contents: read**, publication needs **Pull requests: write**. Use Bearer authentication for `api.github.com` and a process-only HTTPS authorization header for Git fetch from `github.com`. Reject redirects. Never put credentials in the remote URL, logs, job records or browser responses.
-- Local checks are **not sandboxed**. The child environment excludes the token, but PR code has the server user's permissions, filesystem and network access. A dev container does not isolate the checks from Reviewlab. Use **Skip checks** for untrusted code unless a separate isolated worker is available.
+- GitHub: require a nonblank, repository-scoped `GITHUB_TOKEN`. PR reads need **Pull requests: read**, fetch needs **Contents: read**, publication needs **Pull requests: write**. Use Bearer authentication for `api.github.com` and a process-only HTTPS authorization header for Git fetch from `github.com`. Reject redirects. Never put credentials in the remote URL, logs, job records or browser responses.
 
 ### Web API
 
@@ -33,7 +32,6 @@ All routes below use same-origin `POST` with `Content-Type: application/json`. T
 | --- | --- |
 | `/api/queue` | `{url}` creates a job (202); `{}` lists summaries, newest first. |
 | `/api/job` | `{id}` returns the stored job, including settings, revisions, files, checks and suggestions when available. |
-| `/api/run` | `{id, head, run}` resumes a waiting job (202). `run` must be a boolean. This does not publish anything. |
 | `/api/report` | `{id, name}` returns the stored check output. Unknown or expired reports return 404. |
 | `/api/approve` | `{id, preview}` requests publication of the whole displayed batch. Inspect the returned job status to determine the outcome. |
 | `/api/repos` | `{}` lists repository names from GitHub, history and saved settings. `github: false` indicates local results only. |
@@ -41,13 +39,12 @@ All routes below use same-origin `POST` with `Content-Type: application/json`. T
 
 ## Job lifecycle
 
-One background executor handles queued analyses in order. Waiting for user input does not occupy it. Publication is a separate, serialized action.
+One background executor handles queued analyses in order. Publication is a separate, serialized action.
 
 | State | Meaning and next action |
 | --- | --- |
 | `queued` | Persisted before submission. Pending jobs resume on restart. |
-| `running` | Load the PR, check out source if needed, run checks or prepare suggestions. Interrupted analysis becomes `failed`. |
-| `waiting` | Local checks are enabled. Show the head SHA. **Run local checks** or **Skip checks** returns the job to the queue. Waiting persists across restart. |
+| `running` | Load the PR, verify the revision if checks are enabled, run checks and prepare suggestions. Interrupted analysis becomes `failed`. |
 | `ready` | Analysis finished. This does not mean every check passed. Only a nonempty preview can be published. |
 | `publishing` | Persisted before revalidation and submission. An interrupted publication becomes `unknown`. |
 | `published` | GitHub returned HTTP 200. Store the number of comments published. |
@@ -55,26 +52,27 @@ One background executor handles queued analyses in order. Waiting for user input
 | `unknown` | Publication may have succeeded. Inspect GitHub before another attempt. Never retry automatically. |
 
 1. Fetch the open PR, capture `head.sha` and `base.sha`, and reject more than 3,000 changed files. Read all pages of `/files` and verify the total. Snapshot the effective repository settings.
-2. In local mode, ask for trust **before checkout or execution**. On resume, verify the submitted head and re-fetch the PR. Reject a changed head, base or execution mode. Skipping checks or disabling all checks requires no checkout and still produces built-in diff suggestions.
-3. Otherwise fetch `refs/pull/{number}/head` into `:workdir/<id>/source`, compare `FETCH_HEAD` to the captured head and check out that commit. Accept only full 40- or 64-character hexadecimal Git IDs and initialize the matching object format.
-4. Run enabled checks in order, store each result and prepare the preview. A failed or unavailable check does not by itself block publication. The UI warns about unsuccessful checks before confirmation.
+2. Start enabled checks automatically. With all checks disabled, skip Git fetch and prepare built-in diff suggestions from the GitHub patches alone.
+3. Accept only full 40- or 64-character hexadecimal Git IDs. Initialize a temporary bare repository for this job with the matching object format. Fetch `refs/pull/{number}/head` over HTTPS. Compare the fetched commit (`FETCH_HEAD`) with the captured `head.sha`. On mismatch, fail before executing any check. Never check out PR files on the host or in web.
+4. For each enabled check in order, stream `git archive --format=tar <verified-sha>` from that bare repository to a new container on stdin. Use the verified commit, not a moving ref. Do not treat an archive error as a successful check. Store each result. Remove the bare repository in cleanup on success, failure or timeout, including a failed fetch or SHA mismatch. Do not wait for report expiration.
+5. Prepare the preview. A failed or unavailable check does not by itself block publication. The UI warns about unsuccessful checks before confirmation.
 
 ## Checks, configuration and storage
 
-`resources/config.edn` controls the web listener, paths, execution mode, allowed profiles and defaults. `worker.edn` defines trusted commands, images and timeout ceilings. Repository overrides can change check flags, execution profile and limits, retention and suggestion count, **not** commands, worker transport, web listener or storage paths.
+`resources/config.edn` controls the web listener, paths, allowed profiles and defaults. Its `:profiles` map defines trusted commands, images and timeout ceilings. The settings API returns profile names only. Repository overrides can change check flags, execution profile and limits, report retention and suggestion count, **not** commands, images, web listener or storage paths.
 
 | Check | Default | Current behavior |
 | --- | --- | --- |
-| Tests | On | `clojure -M:test`. Local mode uses the PR's dependencies and aliases. |
+| Tests | On | `clojure -M:test` with trusted aliases and preloaded dependencies, not the PR’s `deps.edn`. |
 | Lint | On | Normalize clj-kondo JSON findings. Selected `unused-binding` findings can produce suggestions. |
 | SAST | On | Semgrep with `checks/debug.yaml` (`reviewlab.debug-print`). Findings are advisory. |
 | DAST | On | Start a temporary Reviewlab-compatible app. Check HTTP 200, CSP and `X-Content-Type-Options: nosniff` on loopback. No external target. |
 
-- `:worker :podman` starts the bundled worker with `podman-rootless` automatically. An argv vector selects a custom worker process. The server sends a bounded JSON header and a Git archive over stdin. Rootless Podman and Docker run each check in a fresh nonroot container without workspace mounts, external networking or image pulls. No fallback to local execution. Only `:worker :local` runs commands directly in the checkout.
-- Defaults: profile `clojure`, 300 seconds per check, 1024 MiB and 2 CPUs. Use the smaller of the configured timeout and the check ceiling. Per-check CPU and memory limits apply only to Docker. Nested Podman uses a process limit and shares the dev container's memory limit.
-- Check statuses: `disabled`, `passed`, `failed`, `timeout`, `unavailable`, `invalid report`. Capture at most 64 KiB of combined output. Malformed scanner JSON must not count as a clean result.
-- RocksDB (`:storage :path`) stores job metadata, settings, check summaries, normalized findings, suggestions and publication state. Raw check output is loaded on demand from `:workdir/<id>/reports/<check>.json`. Job transitions and sanitized Git errors go to server stderr. A checkout failure can occur before any check report exists.
-- Check expiration at startup and hourly between jobs. Default retention from completion: source **1 day**, reports **30 days**. Delete only managed subdirectories without following symlinks. The database still contains potentially sensitive findings and snippets after cleanup.
+- Web invokes Docker CLI directly. No worker process, application socket, SSH execution or host execution fallback. Use the prebuilt `reviewlab-checks:local` image with `--pull=never`. Each check runs as nonroot with `--network=none`, a read-only root and private temporary storage. No host mounts, Docker socket, GitHub token, database or shared workspace. Remove the container after each attempt.
+- Defaults: profile `clojure`, 300 seconds per check, 1024 MiB RAM, 2 CPUs and 128 PIDs. Use the smaller of the job timeout and the check ceiling. Tests and the HTTP smoke check execute PR code. Offline checks cannot fetch missing dependencies or reach external services.
+- Check statuses: `disabled`, `passed`, `failed`, `timeout`, `unavailable`, `invalid report`. Keep bounded output (64 KiB). Parse only stdout as the report; stderr is diagnostic data. Check exit status independently. Missing, malformed or truncated scanner JSON cannot count as a clean result. Both streams can contain sensitive or misleading text. Never publish raw reports or diagnostics to GitHub.
+- RocksDB (`:storage :path`) stores job metadata, settings, check summaries, normalized findings, suggestions and publication state. Load raw output on demand from `:workdir/<id>/reports/<check>.json`. Log job transitions and sanitized Git errors, not raw check output. A fetch failure can occur before any report exists.
+- Only reports have a retention period (`:report-days`, default **30 days** from completion). Check expiration at startup and hourly between jobs. Delete only managed directories without following symlinks. Inspect for leftover containers and bare repositories after abrupt termination. Database findings and snippets remain sensitive after cleanup.
 
 ## Suggestions and publication
 
@@ -124,22 +122,22 @@ With no duplicate, expect no write before confirmation and one review after conf
 
 ## Verification and remaining work
 
-**Verified locally:** `clojure -M:test` covers diff parsing, eligibility, pagination, duplicate and revision guards, publication errors, settings, queue recovery, retention, Git checkout, runner limits and the HTTP API. GitHub writes and container execution use test doubles. `clojure -M checks/local-smoke.clj` checks a real temporary HTTP server, not the published Docker port.
+Run `clojure -M:test` for regression coverage. Stubbed GitHub writes and container execution do not verify deployment or live publication.
 
 ### P0 — close the end-to-end review loop
 
-- [ ] From a clean checkout, rebuild the dev container, verify workspace mounting and open `http://127.0.0.1:8080` from the host. Exercise queue, trust prompt, skip, history, logs and approval in a real browser.
-- [ ] On a trusted disposable GitHub PR, verify checkout against the real head SHA, preview the fixture, confirm once and check that **Files changed** offers a one-line replacement. Verify no GitHub write when confirmation is cancelled.
+- [ ] From a clean checkout, rebuild the dev container, verify workspace mounting and open `http://127.0.0.1:8080` from the host. With checks disabled, exercise queue, history and preview in a real browser. Verify the production UI through the loopback tunnel on port 8090.
+- [ ] On a trusted disposable GitHub PR, verify the fetched head SHA and archive contents, preview the fixture, confirm once and check that **Files changed** offers a one-line replacement. Verify no GitHub write when confirmation is cancelled.
 - [ ] With six distinct findings and the default limit, confirm five comments in one review and one skipped finding. Requeue the same revision: expect five duplicates, one skipped finding and no second review. Verify that a changed base or head blocks the old preview.
 
 ### P1 — verify the check environments
 
 - [ ] Verify real JSON reports, source coordinates, the unused-argument suggestion and the debug-print finding. Missing tools must remain distinguishable from passing checks.
-- [ ] Build the trusted images and run all four checks on an isolated worker. Verify timeouts, resource limits, teardown and report delivery over the selected transport. Verify VM operation separately from local execution.
-- [ ] Verify all four checks after dev container recreation with rootless Podman and VFS.
+- [ ] Deploy on the isolated VM. Verify only web has socket access and only loopback publishes the UI. Run all four checks and verify network isolation, limits, timeout and teardown. Confirm a moved ref prevents execution and no bare repository remains after success or failure.
+- [ ] Send valid scanner JSON on stdout with warnings on stderr. Verify parsing, truncation handling and absence of raw output in the GitHub review.
 
 ### Not implemented or committed to the MVP
 
-Individual suggestion approval, CLI publication, additional language profiles, full security scanning, AI review, webhooks, multi-user authentication and automatic removal of database history are not part of the current workflow. Do not treat these as available capabilities.
+Individual suggestion approval, additional language profiles, full security scanning, AI review, webhooks, multi-user authentication and automatic removal of database history are not part of the current workflow. Do not treat these as available capabilities.
 
 [Pull request files](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files) · [Review comments](https://docs.github.com/en/rest/pulls/comments#list-review-comments-on-a-pull-request) · [Create a review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)

@@ -111,8 +111,8 @@ function addReport(check, id, name, expired) {
   check.append(button, log);
 }
 
-function renderChecks({ id, settings, checks = [], 'reports-expired': expired }) {
-  const unavailable = settings?.local ? 'No result. Check the local tools and server user permissions.' : 'No result. Check worker access, the container runtime and the configured image.';
+function renderChecks({ id, checks = [], 'reports-expired': expired }) {
+  const unavailable = 'No result. Check Docker access and the configured image.';
   const list = byId('checks');
   list.replaceChildren();
   byId('check-panel').hidden = !checks.length;
@@ -169,8 +169,6 @@ function renderSuggestions({ suggestions = [], duplicate = 0, skipped = 0 }) {
 }
 
 const approve = byId('approve');
-const localChecks = byId('local-checks');
-const deciding = new Set();
 const active = job => ['queued', 'running', 'publishing'].includes(job.status);
 const pending = new Set();
 const approvalErrors = new Map();
@@ -219,7 +217,6 @@ function select(id) {
   byId('metadata').open = false;
   byId('pr-status').textContent = id ? 'Loading review…' : 'No reviews yet.';
   approve.hidden = true;
-  localChecks.hidden = true;
   renderHistory();
 }
 
@@ -228,31 +225,27 @@ function canApprove(job) {
     !pending.has(job.id) && !approvalErrors.has(job.id);
 }
 
-function renderApplied({ execution, retention, analysis, review, local, podman } = {}) {
-  const details = local ? ['Local checks'] : podman ? ['Rootless Podman'] : [];
+function renderApplied({ execution, retention, analysis, review } = {}) {
+  const details = [];
   if (execution?.profile) details.push(`Profile: ${execution.profile}`);
   if (execution?.timeout != null) details.push(`${execution.timeout} s timeout`);
-  if (!local && !podman && execution?.['memory-mb'] != null) details.push(`${execution['memory-mb']} MiB`);
-  if (!local && !podman && execution?.cpus != null) details.push(`CPUs: ${execution.cpus}`);
+  if (execution?.['memory-mb'] != null) details.push(`${execution['memory-mb']} MiB`);
+  if (execution?.cpus != null) details.push(`CPUs: ${execution.cpus}`);
   const lines = [];
   if (details.length) lines.push(details.join(' · '));
   if (analysis) {
     const enabled = checkKinds.filter(kind => analysis[kind]?.enabled);
     lines.push(`Enabled checks: ${enabled.join(', ') || 'none'}`);
   }
-  if (retention) lines.push(`Retention (days): source ${retention['source-days']} · reports ${retention['report-days']}`);
+  if (retention?.['report-days'] != null) lines.push(`Report retention (days): ${retention['report-days']}`);
   if (review?.['max-suggestions'] != null) lines.push(`Maximum suggestions: ${review['max-suggestions']}`);
   byId('applied').textContent = lines.join('\n');
 }
 
 function renderJob(job) {
   const checksChanged = current?.id !== job.id || current['reports-expired'] !== job['reports-expired'] ||
-    current.settings?.local !== job.settings?.local || JSON.stringify(current.checks) !== JSON.stringify(job.checks);
-  if (current?.id !== job.id || current.head !== job.head || job.status !== 'waiting') byId('run-error').textContent = '';
+    JSON.stringify(current.checks) !== JSON.stringify(job.checks);
   current = job;
-  localChecks.hidden = job.status !== 'waiting' || !job.head;
-  byId('local-head').textContent = job.head || '';
-  byId('run').disabled = byId('skip').disabled = deciding.has(job.id);
   byId('pr-status').textContent = '';
   byId('job-title').textContent = titleOf(job);
   byId('state').textContent = job.status;
@@ -260,7 +253,7 @@ function renderJob(job) {
   byId('job-url').textContent = job.url;
   byId('branches').textContent = [job.base && `Base: ${job.base}`, job.head && `Head: ${job.head}`].filter(Boolean).join('\n');
   renderApplied(job.settings ?? {});
-  byId('expiry').textContent = [job['source-expired'] && 'Source expired', job['reports-expired'] && 'Reports expired'].filter(Boolean).join(' · ');
+  byId('expiry').textContent = job['reports-expired'] ? 'Reports expired' : '';
   let progress = job.stage || '';
   if (pending.has(job.id)) progress = 'Publishing suggestions…';
   else if (job.status === 'published') progress = `Published suggestions: ${job.published ?? job.suggestions?.length ?? 0}`;
@@ -302,11 +295,8 @@ async function refresh(force = false) {
     }
     const unchanged = current && current.updated === summary.updated && current.status === summary.status &&
       (!summary.head || current.head === summary.head);
-    if (!force && unchanged && !active(current) && !(current.status === 'waiting' && localChecks.hidden)) return;
-    if (!unchanged) {
-      approve.hidden = true;
-      localChecks.hidden = true;
-    }
+    if (!force && unchanged && !active(current)) return;
+    if (!unchanged) approve.hidden = true;
     const job = await post('/api/job', { id: selected });
     if (version !== generation) return;
     if (job.id !== selected || job.updated < summary.updated) throw new Error('Review changed. Refresh to load the latest version.');
@@ -320,36 +310,12 @@ async function refresh(force = false) {
     byId('queue-error').textContent = error.message;
     byId('pr-status').textContent = '';
     approve.hidden = true;
-    localChecks.hidden = true;
   } finally {
     if (version === generation && (retry || jobs.some(active))) {
       timer = setTimeout(() => refresh(retry), retry ? 5000 : 2000);
     }
   }
 }
-
-async function decideChecks(run) {
-  if (localChecks.hidden || byId('run').disabled || current?.status !== 'waiting' || !current.head) return;
-  const { id, head, url } = current;
-  if (run && !window.confirm(`Run local checks for ${url}?\nHead SHA: ${head}\n\n${byId('local-risk').textContent}`)) return;
-  deciding.add(id);
-  byId('run').disabled = byId('skip').disabled = true;
-  byId('run-error').textContent = '';
-  try {
-    const updated = await post('/api/run', { id, head, run });
-    if (updated.id !== id || updated.head !== head) throw new Error('Review changed. Refresh to load the latest version.');
-    if (current?.id === id && current.head === head && current.status === 'waiting' && current.updated <= updated.updated) {
-      renderJob(updated);
-    }
-  } catch (error) {
-    if (current?.id === id && current.head === head && current.status === 'waiting') byId('run-error').textContent = error.message;
-  } finally {
-    deciding.delete(id);
-    refresh(true);
-  }
-}
-byId('run').onclick = () => decideChecks(true);
-byId('skip').onclick = () => decideChecks(false);
 
 approve.onclick = async () => {
   const job = current;
@@ -452,14 +418,14 @@ async function requestSettings(settings, success) {
   settingsError.textContent = '';
   settingsStatus.textContent = settings ? 'Saving settings…' : 'Loading settings…';
   try {
-    const { analysis, execution, retention, review, profiles, local = false, podman = false } = await post('/api/settings', { repo: target, settings });
+    const { analysis, execution, retention, review, profiles } = await post('/api/settings', { repo: target, settings });
     if (repo.value !== target) return unload();
     const profile = byId('profile');
     const names = profiles ?? (settings && Array.from(profile.options, option => option.value));
     const selectedProfile = execution?.profile ?? 'clojure';
     const values = {
       timeout: execution?.timeout, 'memory-mb': execution?.['memory-mb'], cpus: execution?.cpus,
-      'source-days': retention?.['source-days'], 'report-days': retention?.['report-days'],
+      'report-days': retention?.['report-days'],
       limit: review?.['max-suggestions']
     };
     for (const key of Object.keys(values)) {
@@ -477,10 +443,6 @@ async function requestSettings(settings, success) {
     profile.value = selectedProfile;
     for (const kind of checkKinds) byId(kind).checked = analysis[kind].enabled;
     for (const [key, value] of Object.entries(values)) byId(key).value = value;
-    byId('memory-mb').parentElement.hidden = byId('cpus').parentElement.hidden = local || podman;
-    byId('check-mode').textContent = local ? 'Local checks run with the server user’s permissions. Only run trusted code.'
-         : podman ? 'Rootless Podman runs each check in a separate container without external network access.'
-         : 'Checks require a configured worker.';
     byId('target').textContent = target;
     loadedRepo = target;
     preferences.hidden = false;
@@ -507,7 +469,7 @@ preferences.addEventListener('submit', event => {
       profile: byId('profile').value, timeout: byId('timeout').valueAsNumber,
       'memory-mb': byId('memory-mb').valueAsNumber, cpus: byId('cpus').valueAsNumber
     },
-    retention: { 'source-days': byId('source-days').valueAsNumber, 'report-days': byId('report-days').valueAsNumber },
+    retention: { 'report-days': byId('report-days').valueAsNumber },
     review: { 'max-suggestions': byId('limit').valueAsNumber }
   }, 'Settings saved.');
 });

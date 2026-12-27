@@ -25,11 +25,11 @@
 
 (defn store! [dir {:keys [name output status] :as check}]
   (let [scanner? (and (#{"lint" "sast"} name) (#{"passed" "failed"} status))
-        findings (when scanner? (parse-findings name output))
-        result (cond-> (dissoc check :output)
+        findings (when (and scanner? (not (:truncated check))) (parse-findings name output))
+        result (cond-> (dissoc check :output :stderr)
                  findings (assoc :findings findings)
                  (and scanner? (nil? findings)) (assoc :status "invalid report"))]
-    (if (empty? output)
+    (if (and (empty? output) (empty? (:stderr check)))
       result
       (let [file (io/file dir "reports" (str name ".json"))]
         (Files/writeString (.toPath file) (json/write-str check)
@@ -46,20 +46,25 @@
              (directory? dir) (directory? (io/file dir "reports")))
     (let [file (.toPath (io/file dir "reports" (str name ".json")))]
       (when (Files/isRegularFile file (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
-        (get (json/read-str (Files/readString file)) "output")))))
+        (let [{:strs [output stderr]} (json/read-str (Files/readString file))]
+          (if (seq stderr) (str output "\n[stderr]\n" stderr) output))))))
+
+(defn remove-tree! [file]
+  (let [path (.toPath file)]
+    (when (Files/exists path (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+      (with-open [paths (Files/walk path (make-array FileVisitOption 0))]
+        (doseq [entry (reverse (iterator-seq (.iterator paths)))]
+          (Files/deleteIfExists entry))))))
 
 (defn expire! [dir job now]
   ;; Only manage the two subdirectories created by this version. Never traverse PR symlinks.
   (reduce (fn [result [folder setting flag]]
-            (let [days (get-in job [:settings :retention setting])
-                  path (.toPath (io/file dir folder))]
+            (let [days (get-in job [:settings :retention setting] (when (= setting :source-days) 0))
+                  file (io/file dir folder)]
               (if (and (:managed job) (:finished job) days (not (flag job))
                        (>= (- now (:finished job)) (* 86400000 days)) (directory? dir))
                 (do
-                  (when (Files/exists path (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
-                    (with-open [paths (Files/walk path (make-array FileVisitOption 0))]
-                      (doseq [entry (reverse (iterator-seq (.iterator paths)))]
-                        (Files/deleteIfExists entry))))
+                  (remove-tree! file)
                   (assoc result flag true))
                 result)))
           job [["source" :source-days :source-expired] ["reports" :report-days :reports-expired]]))

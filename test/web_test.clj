@@ -42,20 +42,30 @@
         (do (Thread/sleep 20) (recur (dec attempts)))
         job))))
 
-(deftest local-ui
+(deftest reject-wildcard-listeners
+  (doseq [host ["0.0.0.0" "::"]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"specific web listener"
+                          (web/start {:web {:host host}} nil 0)))))
+
+(deftest docker-ui
   (let [root (.toFile (Files/createTempDirectory "reviewlab-web" (make-array FileAttribute 0)))
-        defaults (assoc (config/load-config) :worker :local :workdir (str root "/work") :storage {:path (str root "/db")})
+        defaults (assoc (config/web-config (config/load-config) {}) :workdir (str root "/work") :storage {:path (str root "/db")})
+        legacy {:id (str (random-uuid)) :created 1 :status "waiting" :head "abc"
+                :settings {:local true :retention {:source-days 1}}}
+        _ (with-open [db (config/open-db defaults)]
+            (.put db (.getBytes (str "job/" (:id legacy)) "UTF-8") (.getBytes (pr-str legacy) "UTF-8")))
         {:keys [url] :as app} (web/start defaults "secret" 0)
         repo {:repo "org/repo"}
-        original (assoc (select-keys defaults [:profiles :analysis :execution :retention :review]) :local true)]
+        original (assoc (select-keys defaults [:analysis :execution :retention :review])
+                        :profiles ["clojure"])]
     (try
       (let [address (.getAddress (.getAddress ^HttpServer (:server app)))
             host (get-in defaults [:web :host])]
-        (if (= "0.0.0.0" host)
-          (is (.isAnyLocalAddress address))
-          (is (= (InetAddress/getByName host) address))))
+        (is (= (InetAddress/getByName host) address)))
       (with-open [client (HttpClient/newHttpClient)]
         (let [post #(request client url %1 url %2)]
+          (is (= 404 (first (post "/api/run" {:id (:id legacy) :head "abc" :run true}))))
+          (is (= "failed" (:status (second (post "/api/job" {:id (:id legacy)})))))
           (doseq [path ["/" "/style.css" "/app.js"]]
             (let [[status content] (request client url path nil nil)]
               (is (= 200 status))
@@ -69,7 +79,7 @@
           (is (= 400 (first (post "/api/settings" (assoc repo :settings {:token "secret"})))))
           (is (= [200 original] (post "/api/settings" repo)))
           (let [updated (assoc-in original [:review :max-suggestions] 2)]
-            (is (= [200 updated] (post "/api/settings" (assoc repo :settings (dissoc updated :profiles :local)))))
+            (is (= [200 updated] (post "/api/settings" (assoc repo :settings (dissoc updated :profiles)))))
             (is (= [200 updated] (post "/api/settings" repo)))
             (with-redefs [jobs/history (constantly [{:repo "org/older"}])
                           reviewer/send-request (constantly [200 "[{\"full_name\":\"Org/Repo\"},{\"full_name\":\"a/new\"}]"])]
@@ -80,7 +90,6 @@
           (let [input {:url "https://github.com/org/repo/pull/7"}
                 file {:filename "app.clj" :patch "@@ -0,0 +1,3 @@\n+;;Fix\n+(defn foo [arg] 2)\n+;;Next" :status "added" :additions 3 :deletions 0}
                 root "/repos/org/repo/pulls/7"
-                revision (atom "abc")
                 payload (atom nil)
                 calls (atom [])]
             (is (= 200 (first (post "/api/settings" (assoc repo :settings {:review {:max-suggestions 2}
@@ -88,7 +97,7 @@
             (is (= 400 (first (post "/api/queue" {:url "not a PR"}))))
             (is (= 404 (first (post "/api/job" {:id "missing"}))))
             (is (= 403 (first (request client url "/api/approve" "https://example.com" {}))))
-            (with-redefs [jobs/checkout! (fn [dir _ _] (.mkdir dir))
+            (with-redefs [jobs/fetch-source! (fn [dir _ _] (.mkdir dir))
                           runner/check! (fn [_ label _]
                                                                     {:name label :status "passed"
                                                                      :output (if (= label "lint")
@@ -101,40 +110,19 @@
                             (let [path (.getPath (.uri req))]
                               (swap! calls conj [(.method req) path])
                               (condp = path
-                                root [200 (json/write-str {:head {:sha @revision} :base {:sha "def"}
+                                root [200 (json/write-str {:head {:sha "abc"} :base {:sha "def"}
                                                           :changed_files 1 :state "open"})]
                                 (str root "/files") [200 (json/write-str [file])]
                                 (str root "/comments") [200 "[]"]
                                 (str root "/reviews")
                                 (do (reset! payload (request-json req)) [200 "{}"]))))]
-              (let [id (:id (second (post "/api/queue" input)))]
-                (is (= "waiting" (:status (await-job post id))))
-                (is (= 202 (first (post "/api/run" {:id id :head "abc" :run false}))))
-                (let [result (await-job post id)]
-                  (is (= "ready" (:status result)))
-                  (is (seq (:suggestions result)))
-                  (is (empty? (:checks result)))
-                  (is (not (.exists (io/file (:workdir defaults) id))))))
-              (let [id (:id (second (post "/api/queue" input)))]
-                (is (= "waiting" (:status (await-job post id))))
-                (reset! revision "changed")
-                (is (= 202 (first (post "/api/run" {:id id :head "abc" :run true}))))
-                (is (= "failed" (:status (await-job post id))))
-                (is (not (.exists (io/file (:workdir defaults) id))))
-                (reset! revision "abc"))
               (let [[status {:keys [id]}] (post "/api/queue" input)
-                    request {:id id :head "abc" :run true}
-                    _ (is (= "waiting" (:status (await-job post id))))
-                    _ (is (not (.exists (io/file (:workdir defaults) id))))
-                    _ (is (= 400 (first (post "/api/run" (assoc request :head "old")))))
-                    _ (is (= 400 (first (post "/api/run" (assoc request :run "yes")))))
-                    _ (is (= 202 (first (post "/api/run" request))))
                     result (await-job post id)
                     approval {:id id :preview (:preview result)}]
                 (is (= 202 status))
-                (is (= 400 (first (post "/api/run" request))))
                 (is (= "ready" (:status result)))
-                (is (.isDirectory (io/file (:workdir defaults) id "source")))
+                (is (not (.exists (io/file (:workdir defaults) id "source"))))
+                (is (= {:report-days 30} (get-in result [:settings :retention])))
                 (is (= (:execution defaults) (get-in result [:settings :execution])))
                 (is (not-any? :output (:checks result)))
                 (is (= [200 {:output "ok"}] (post "/api/report" {:id id :name "tests"})))
