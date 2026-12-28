@@ -158,3 +158,8 @@
                         (throw (ex-info "Publication outcome unknown." {::unknown true}))))]
     (when-not (= 200 status) (fail (str "GitHub HTTP " status)))
     (count suggestions)))
+
+;;Intentional review sample: missing space, unused argument and debug print.
+(comment
+  (defn review-example [value]
+    (println "DEBUG" "review sample")))
