@@ -56,15 +56,21 @@
         (doseq [entry (reverse (iterator-seq (.iterator paths)))]
           (Files/deleteIfExists entry))))))
 
+(defn- deadlines [job]
+  (when (and (:managed job) (:finished job))
+    (for [[folder setting flag] [["source" :source-days :source-expired] ["reports" :report-days :reports-expired]]
+          :let [days (get-in job [:settings :retention setting] (when (= setting :source-days) 0))]
+          :when (and days (not (flag job)))]
+      [(+ (:finished job) (* 86400000 days)) folder flag])))
+
+(defn next-expiry [job]
+  (when-let [times (seq (map first (deadlines job)))]
+    (apply min times)))
+
 (defn expire! [dir job now]
-  ;; Only manage the two subdirectories created by this version. Never traverse PR symlinks.
-  (reduce (fn [result [folder setting flag]]
-            (let [days (get-in job [:settings :retention setting] (when (= setting :source-days) 0))
-                  file (io/file dir folder)]
-              (if (and (:managed job) (:finished job) days (not (flag job))
-                       (>= (- now (:finished job)) (* 86400000 days)) (directory? dir))
-                (do
-                  (remove-tree! file)
+  (reduce (fn [result [deadline folder flag]]
+            (if (and (<= deadline now) (directory? dir))
+              (do (remove-tree! (io/file dir folder))
                   (assoc result flag true))
-                result)))
-          job [["source" :source-days :source-expired] ["reports" :report-days :reports-expired]]))
+              result))
+          job (deadlines job)))

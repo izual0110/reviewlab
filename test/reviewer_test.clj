@@ -72,7 +72,10 @@
                     (is (= ["Bearer token"] (.allValues (.headers request) "Authorization")))
                     (is (.isPresent (.timeout request)))
                     (swap! requests conj (str (.uri request)))
-                    [200 (json/write-str (case (count @requests) 1 open-pr 2 first-page 3 [last-file]))])]
+                    [200 (json/write-str (case (count @requests)
+                                           1 open-pr
+                                           2 (map #(assoc % :patch "ignored" :sha "unused") first-page)
+                                           3 [(assoc last-file :blob_url "unused")]))])]
       (is (= {:head "abc" :base "def" :repo "example/my.repo-1" :path "/repos/example/my.repo-1/pulls/42"
                     :files (conj first-page last-file)}
              (reviewer/fetch-pr (str url "/") "token")))

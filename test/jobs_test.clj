@@ -82,7 +82,12 @@
           (is (= "invalid report" (:status (reports/store! dir {:name "lint" :status "passed" :output "{"}))))
           (#'jobs/save! queue {:id id :created now :status "ready" :managed true :finished now
                               :settings {:retention {:source-days 1 :report-days 30}} :checks [check]})
-          (jobs/expire! queue (+ now day -1))
+          (is (not (contains? (first (jobs/history queue)) :expires-at)))
+          (let [ahead (+ now day)]
+            (swap! (:index queue) assoc-in [id :summary :updated] ahead)
+            (is (< ahead (:updated (#'jobs/save! queue (jobs/lookup queue id))))))
+          (with-redefs [jobs/lookup (fn [& _] (is false "Read before expiry"))]
+            (jobs/expire! queue (+ now day -1)))
           (is (.exists source))
           (jobs/expire! queue (+ now day))
           (is (not (.exists source)))
@@ -93,6 +98,8 @@
           (is (nil? (jobs/report queue id "sast")))
           (is (not (.exists (io/file dir "reports"))))
           (is (true? (:reports-expired (jobs/lookup queue id))))
+          (with-redefs [jobs/lookup (fn [& _] (is false "Read after cleanup"))]
+            (jobs/expire! queue (+ now (* 31 day))))
           (is (= [check] (:checks (jobs/lookup queue id)))))))))
 
 (deftest restart-queue

@@ -14,15 +14,20 @@
 
 (defn- bytes-of [^String s] (.getBytes s StandardCharsets/UTF_8))
 
+(defn- index-entry [job]
+  {:summary (select-keys job [:id :url :repo :created :updated :status :stage])
+   :expires-at (reports/next-expiry job)})
+
 (defn- save! [{:keys [^RocksDB db index]} job]
-  (let [updated (assoc job :updated (System/currentTimeMillis))]
+  ;; Polling uses :updated as a version, even for writes in the same millisecond.
+  (let [previous (get-in @index [(:id job) :summary])
+        updated (assoc job :updated (max (System/currentTimeMillis) (inc (or (:updated previous) 0))))]
     (with-open [opts (doto (WriteOptions.) (.setSync true))]
       (.put db opts (bytes-of (str "job/" (:id job))) (bytes-of (pr-str updated))))
-    (let [previous (get @index (:id job))]
-      (when (or (not= (:stage previous) (:stage job)) (not= (:status previous) (:status job)))
-        (log/logf (if (:error job) :error :info) "job=%s status=%s stage=%s"
-                  (:id job) (:status job) (or (:stage job) "-"))))
-    (swap! index assoc (:id job) (select-keys updated [:id :url :repo :created :updated :status :stage]))
+    (when (or (not= (:stage previous) (:stage job)) (not= (:status previous) (:status job)))
+      (log/logf (if (:error job) :error :info) "job=%s status=%s stage=%s"
+                (:id job) (:status job) (or (:stage job) "-")))
+    (swap! index assoc (:id job) (index-entry updated))
     updated))
 
 (defn lookup [{:keys [^RocksDB db index]} id]
@@ -31,16 +36,17 @@
       (edn/read-string (String. ^bytes data StandardCharsets/UTF_8)))))
 
 (defn history [{:keys [index]}]
-  (sort-by :created > (vals @index)))
+  (sort-by :created > (map :summary (vals @index))))
 
 (defn report [{:keys [db defaults] :as queue} id name]
   (locking db
     (when-let [job (lookup queue id)]
       (reports/load-output (io/file (:workdir defaults) id) job name))))
 
-(defn expire! [{:keys [db defaults] :as queue} now]
-  (doseq [{:keys [id status]} (history queue)
-          :when (and (parse-uuid id) (not (#{"queued" "running" "publishing"} status)))]
+(defn expire! [{:keys [db defaults index] :as queue} now]
+  (doseq [[id {:keys [summary expires-at]}] @index
+          :when (and expires-at (<= expires-at now) (parse-uuid id)
+                     (not (#{"queued" "running" "publishing"} (:status summary))))]
     (try
       (locking db
         (let [job (lookup queue id)
@@ -177,7 +183,7 @@
       (.seek it (bytes-of "job/"))
       (while (and (.isValid it) (str/starts-with? (String. (.key it) StandardCharsets/UTF_8) "job/"))
         (let [job (edn/read-string (String. (.value it) StandardCharsets/UTF_8))]
-          (swap! index assoc (:id job) (select-keys job [:id :url :repo :created :updated :status :stage])))
+          (swap! index assoc (:id job) (index-entry job)))
         (.next it))
       (.status it))
     (let [worker (Executors/newSingleThreadScheduledExecutor)

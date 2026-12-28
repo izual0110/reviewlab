@@ -123,6 +123,9 @@
       (fail "Expected one GitHub pull request URL."))
     {:repo (str owner "/" repo) :number number :path (str "/repos/" owner "/" repo "/pulls/" number)}))
 
+(defn- eligible? [{:keys [filename status]}]
+  (and (not= "removed" status) (re-find #"\.clj[sc]?$" filename)))
+
 (defn fetch-pr [url token]
   (let [{:keys [repo path]} (parse-pr url)]
     (when (str/blank? token)
@@ -137,7 +140,9 @@
       (when (> changed_files 3000)
         (fail "Pull request exceeds 3000 files."))
       (let [pages (quot (+ changed_files 99) 100)
-            files (into [] (mapcat #(get-json token (str path "/files?per_page=100&page=" %)))
+            files (into [] (comp (mapcat #(get-json token (str path "/files?per_page=100&page=" %)))
+                                 (map #(select-keys % (cond-> [:filename :status :additions :deletions]
+                                                        (eligible? %) (conj :patch)))))
                         (range 1 (inc pages)))]
         (when-not (= changed_files (count files))
           (fail "File count changed. Run again."))
@@ -156,8 +161,7 @@
                           {:keys [rule path line column]} (:findings check)
                           :when (= "unused-binding" rule)]
                       [path line column]))
-        eligible (filter #(and (not= "removed" (:status %))
-                               (re-find #"\.clj[sc]?$" (:filename %))) files)
+        eligible (filter eligible? files)
         missing (count (filter #(str/blank? (:patch %)) eligible))
         all (mapcat #(findings unused %) (remove #(str/blank? (:patch %)) eligible))
         unique (distinct all)

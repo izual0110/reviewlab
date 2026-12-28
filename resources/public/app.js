@@ -233,16 +233,18 @@ function renderHistory() {
     if (!row) {
       row = document.createElement('button');
       row.dataset.id = job.id;
+      const date = new Date(job.created).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
+      row.append(span('subject', titleOf(job)), stateLabel(job.status), span('date', date));
       row.onclick = () => {
         selectionVersion++;
         select(job.id);
         refresh(true);
       };
     }
-    row.setAttribute('aria-pressed', job.id === selected);
-    const state = stateLabel(job.status);
-    const date = new Date(job.created).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
-    row.replaceChildren(span('subject', titleOf(job)), state, span('date', date));
+    const pressed = String(job.id === selected);
+    if (row.getAttribute('aria-pressed') !== pressed) row.setAttribute('aria-pressed', pressed);
+    const state = row.children[1];
+    if (state.dataset.state !== job.status) state.replaceWith(stateLabel(job.status));
     if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
     rows.delete(job.id);
   });
@@ -283,6 +285,7 @@ function renderApplied({ execution, retention, analysis, review } = {}) {
 }
 
 function renderJob(job) {
+  const filesChanged = current?.id !== job.id || (!current.files && job.files);
   const checksChanged = current?.id !== job.id || current['reports-expired'] !== job['reports-expired'] ||
     JSON.stringify(current.checks) !== JSON.stringify(job.checks);
   current = job;
@@ -305,7 +308,7 @@ function renderJob(job) {
   byId('approval-error').textContent = job.error ? '' : approvalErrors.get(job.id) || '';
   byId('file-panel').hidden = !job.files;
   byId('analysis').hidden = !job.suggestions;
-  renderFiles(job.files);
+  if (filesChanged) renderFiles(job.files);
   if (checksChanged) renderChecks(job);
   renderSuggestions(job);
   if (!publish.hidden) byId('review-status').append(' Only approved suggestions will be published.');
@@ -336,14 +339,14 @@ async function refresh(force = false) {
     }
     const unchanged = current && current.updated === summary.updated && current.status === summary.status &&
       (!summary.head || current.head === summary.head);
-    if (!force && unchanged && !active(current)) return;
+    if (!force && unchanged) return;
     if (!unchanged) publish.hidden = true;
     const job = await post('/api/job', { id: selected });
     if (version !== generation) return;
     if (job.id !== selected || job.updated < summary.updated) throw new Error('Review changed. Refresh to load the latest version.');
     if (job.status !== 'ready') approvalErrors.delete(job.id);
     jobs[jobs.indexOf(summary)] = job;
-    renderHistory();
+    if (job.status !== summary.status) renderHistory();
     renderJob(job);
   } catch (error) {
     if (version !== generation) return;

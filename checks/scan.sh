@@ -3,12 +3,8 @@ set -eu
 
 # Keep relative paths, but exclude symlinks, project configs and ignore files.
 mkdir /tmp/input
-find . -type f \( -name '*.clj' -o -name '*.cljs' -o -name '*.cljc' \) -exec sh -ec '
-    for file do
-        mkdir -p "/tmp/input/${file%/*}"
-        ln "$file" "/tmp/input/$file"
-    done
-' sh {} +
+find . -type f \( -name '*.clj' -o -name '*.cljs' -o -name '*.cljc' \) \
+    -exec cp --link --parents --target-directory=/tmp/input -- {} +
 cd /tmp/input
 case "$1" in
     lint)
