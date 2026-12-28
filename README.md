@@ -113,7 +113,7 @@ repositories accessible to `GITHUB_TOKEN`, including private names, alongside
 review history and saved repositories. Manual entry works without GitHub access.
 
 **Settings** controls the maximum number of suggestions per repository (default
-five). The limit applies before filtering existing comments, so rerunning the same
+50). The limit applies before filtering existing comments, so rerunning the same
 analysis does not publish the next batch. Skipped items include eligible files
 without a patch and findings over the limit. All four checks are enabled by default. Saved repository settings override these defaults.
 

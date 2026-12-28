@@ -83,7 +83,7 @@ Only added lines in non-deleted `.clj`, `.cljs` and `.cljc` files are eligible. 
 - **Comment spacing:** match `^[ \t]*;;[A-Za-z]`, insert one space after `;;` and preserve the rest. This text rule can also match lines inside multiline strings.
 - **Unused argument:** require a clj-kondo `unused-binding` finding at the exact path, line and column of a simple single parameter on a `defn` or `defn-` line. Prefix the argument with `_`. Never treat a tool's message as replacement code.
 
-Keep distinct findings in file and patch order. Apply `:review :max-suggestions` (default **5**) **before** reading existing review comments. With no candidates, skip `/comments`. Otherwise read all pages and suppress exact matches on `original_commit_id`, `path`, `original_line`, `side: RIGHT` and `body`. Do not fill vacated slots from later findings.
+Keep distinct findings in file and patch order. Apply `:review :max-suggestions` (default **50**) **before** reading existing review comments. With no candidates, skip `/comments`. Otherwise read all pages and suppress exact matches on `original_commit_id`, `path`, `original_line`, `side: RIGHT` and `body`. Do not fill vacated slots from later findings.
 
 - `duplicate`: repeated findings in this run plus selected findings already present on GitHub. Count a suppressed occurrence only once.
 - `skipped`: eligible files missing a patch plus distinct findings over the limit.
@@ -130,7 +130,7 @@ Run `clojure -M:test` for regression coverage. Stubbed GitHub writes and contain
 
 - [ ] From a clean checkout, rebuild the dev container, verify workspace mounting and open `http://127.0.0.1:8080` from the host. With checks disabled, exercise queue, history and preview in a real browser. Verify the production UI through the loopback tunnel on port 8090.
 - [ ] On a trusted disposable GitHub PR, verify the fetched head SHA and archive contents, preview the fixture, confirm once and check that **Files changed** offers a one-line replacement. Verify no GitHub write when confirmation is cancelled.
-- [ ] With six distinct findings and the default limit, confirm five comments in one review and one skipped finding. Requeue the same revision: expect five duplicates, one skipped finding and no second review. Verify that a changed base or head blocks the old preview.
+- [ ] With 51 distinct findings and the default limit, confirm 50 comments in one review and one skipped finding. Requeue the same revision: expect 50 duplicates, one skipped finding and no second review. Verify that a changed base or head blocks the old preview.
 
 ### P1 — verify the check environments
 

@@ -18,6 +18,7 @@
             :sast {:enabled true} :dast {:enabled true}} (:analysis defaults)))
     (is (= {:profile "clojure" :timeout 300 :memory-mb 1024 :cpus 2} (:execution defaults)))
     (is (= {:report-days 30} (:retention defaults)))
+    (is (= 50 (get-in defaults [:review :max-suggestions])))
     (doseq [invalid [{:web nil} {:web {:host " " :port 8080}}
                      {:web {:host "127.0.0.1" :port 0}} {:web {:host "127.0.0.1" :port 65536}}
                      {:worker :local} {:worker :docker} {:worker ["ssh"]}
