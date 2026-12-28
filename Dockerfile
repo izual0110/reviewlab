@@ -45,7 +45,7 @@ CMD ["sleep", "infinity"]
 FROM tools AS checks
 COPY --chmod=0644 checks/scan.sh /opt/scan.sh
 # Create traversable directories before COPY applies the file-only mode 0644.
-RUN command -v find && command -v ln && install -d -m 0755 /opt/kondo /opt/rules /opt/project/resources
+RUN command -v find && command -v cp && install -d -m 0755 /opt/kondo /opt/rules /opt/project/resources
 COPY --chmod=0644 checks/debug.yaml /opt/rules/debug.yaml
 ENV SEMGREP_SEND_METRICS=off SEMGREP_ENABLE_VERSION_CHECK=0
 ENV CLJ_CONFIG=/opt/clojure-config CLJ_CACHE=/opt/classpath \
@@ -71,9 +71,15 @@ RUN --network=none <<'EOF'
 set -eu
 mkdir /tmp/sample
 cd /tmp/sample
-echo '(ns sample)' > sample.clj
+mkdir src
+echo '(ns sample)' > src/sample.clj
+ln -s src/sample.clj link.clj
+touch config.edn
 status=0
 sh /opt/scan.sh lint > /tmp/report || status=$?
+test src/sample.clj -ef /tmp/input/src/sample.clj
+test ! -e /tmp/input/link.clj && test ! -L /tmp/input/link.clj
+test ! -e /tmp/input/config.edn
 if [ "$status" -ne 0 ] || ! grep -q '"findings"' /tmp/report; then
     echo "clj-kondo self-test failed: exit=$status, expected 0 and findings" >&2
     cat /tmp/report >&2

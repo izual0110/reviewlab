@@ -1,7 +1,7 @@
 # Reviewlab
 
-A Clojure web application for reviewing GitHub pull requests and publishing
-inline suggestions. See the [specification](spec/SPEC.md).
+A Clojure web application for checking GitHub repositories and pull requests.
+Publish inline suggestions on a PR or open a new PR with selected fixes. See the [specification](spec/SPEC.md).
 
 ## Deployment on a dedicated VM
 
@@ -22,7 +22,8 @@ share the host kernel. Do not treat them as a security boundary for hostile code
 1. Install rootful Docker Engine, Docker CLI, BuildKit and Compose on the VM.
    Use the local daemon. Export `GITHUB_TOKEN` in the deployment shell. Limit it
    to the required repositories with **Contents: read** and **Pull requests: read**.
-   Grant **Pull requests: write** only if you intend to publish reviews.
+   Grant **Pull requests: write** to publish reviews or create PRs. Only creating
+   a fixes PR also requires **Contents: write**. Use a repository-scoped token.
 2. From a trusted Reviewlab checkout on the VM, run:
 
    ```sh
@@ -70,17 +71,32 @@ the `dev` target and has no Docker endpoint. Use it for UI development and
 unit tests, not Docker checks. Disable all checks for diff-only reviews or run
 `clojure -M:web` outside the Dev Container. Do not mount the socket into it.
 
+## Check a repository
+
+Enter `https://github.com/owner/repo` in the queue to check the default branch.
+Reviewlab fetches the pinned revision even when all Docker checks are disabled.
+It looks for comment spacing and supported unused arguments across Clojure files,
+not only a PR diff. Other warnings and failed checks remain advisory.
+
+Select fixes with **Approve**, then confirm **Create PR**. Reviewlab rechecks the
+default branch, creates one commit on a new `reviewlab/<job-id>` branch and opens
+a PR. It never merges or pushes to the default branch. A push or PR can run CI.
+No fixable findings means no PR. If publication fails, inspect GitHub before
+retrying: the branch may already exist. Use the job ID to identify it.
+
 ## Review queue
 
 1. Web uses `GITHUB_TOKEN` for GitHub API calls and HTTPS Git fetches only.
    Never pass it to the browser or check containers.
-2. Select **Add to queue**. Enabled checks start automatically. Web fetches the
+2. Enter `https://github.com/owner/repo/pull/123` and select **Add to queue**.
+   Enabled checks start automatically. Web fetches the
    PR ref into a temporary bare Git repository and verifies the head SHA. If the
    ref moved, queue the PR again. Web streams `git archive` of that SHA to each
    check on stdin without a checkout, then removes the bare repository after
    checks, including on failure. No submodules or Git LFS objects are fetched.
    With all checks disabled, built-in diff analysis needs no Git fetch.
 3. Select a job in **History** to inspect checks, logs, files and suggested fixes.
+   Use **Older** and **Newer** to move between pages of 50 jobs.
    A `ready` job has finished analysis; individual checks can still have failed
    or been unavailable. On added `.clj`, `.cljs` and `.cljc` lines the built-in
    rule suggests `;;TODO` → `;; TODO` (also possible in multiline strings).
@@ -96,7 +112,9 @@ unit tests, not Docker checks. Disable all checks for diff-only reviews or run
    If the outcome is unknown, check GitHub before queueing another review.
 
 RocksDB stores job status, timestamps, revisions, file metadata, settings, check
-results, suggestions and publication state. After restart, queued work resumes;
+results, suggestions and publication state. On the first start with an existing
+DB, Reviewlab builds compact history entries automatically. Subsequent writes
+save the job and its history entry atomically. After restart, queued work resumes;
 interrupted analysis is marked failed and interrupted publication is marked
 unknown. Raw check output is in `:workdir/<job-id>/reports/<check>.json` and
 is loaded on demand. The queue checks expiration on startup and hourly, between
@@ -110,7 +128,7 @@ repositories accessible to `GITHUB_TOKEN`, including private names, alongside
 review history and saved repositories. Manual entry works without GitHub access.
 
 **Settings** controls the maximum number of suggestions per repository (default
-five). The limit applies before filtering existing comments, so rerunning the same
+50). The limit applies before filtering existing comments, so rerunning the same
 analysis does not publish the next batch. Skipped items include eligible files
 without a patch and findings over the limit. All four checks are enabled by default. Saved repository settings override these defaults.
 
@@ -150,7 +168,9 @@ Keep `GITHUB_TOKEN` in the server environment.
 
 ## Development
 
-Run the tests with the Clojure CLI and JDK 27. No GitHub token is needed.
+GitHub Actions runs the tests on pushes and pull requests using the `clojure`
+stage of the Dockerfile. To run them locally, use the Clojure CLI and JDK 27.
+No GitHub token is needed.
 
 ```sh
 clojure -M:test

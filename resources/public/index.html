@@ -20,9 +20,9 @@
     <section id="pr" aria-labelledby="pr-title">
       <h1 id="pr-title" tabindex="-1">Review queue</h1>
       <form id="lookup">
-        <label for="url">GitHub pull request URL</label>
+        <label for="url">GitHub repository or pull request URL</label>
         <div class="row">
-          <input id="url" type="url" required placeholder="https://github.com/owner/repo/pull/123" spellcheck="false" autocapitalize="none" aria-describedby="pr-error">
+          <input id="url" type="url" required placeholder="https://github.com/owner/repo" spellcheck="false" autocapitalize="none" aria-describedby="pr-error">
           <button>Add to queue</button>
         </div>
         <p id="pr-error" role="alert"></p>
@@ -35,15 +35,20 @@
           </div>
           <p id="queue-error" role="alert"></p>
           <div id="jobs"></div>
+          <div id="pages" class="summary" hidden>
+            <button id="newer" type="button">Newer</button>
+            <button id="older" type="button">Older</button>
+          </div>
         </aside>
         <article aria-label="Selected review">
           <p id="pr-status" role="status">Loading reviews…</p>
           <div id="detail" hidden>
             <div class="summary">
-              <h2><a id="job-title" target="_blank" rel="noopener noreferrer" title="Open pull request on GitHub in a new tab"></a></h2>
+              <h2><a id="job-title" target="_blank" rel="noopener noreferrer" title="Open on GitHub in a new tab"></a></h2>
               <strong id="state"></strong>
             </div>
             <p id="progress" role="status"></p>
+            <a id="created-pr" target="_blank" rel="noopener noreferrer" hidden>Open created pull request</a>
             <p id="job-error" role="alert"></p>
             <p id="expiry"></p>
             <details id="metadata">

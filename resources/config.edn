@@ -17,4 +17,4 @@
             :dast {:enabled true}}
  :execution {:profile "clojure" :timeout 300 :memory-mb 1024 :cpus 2}
  :retention {:report-days 30}
- :review {:max-suggestions 5}}
+ :review {:max-suggestions 50}}

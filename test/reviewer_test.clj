@@ -61,6 +61,28 @@
     (doseq [token [nil "" " \t"]]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"GITHUB_TOKEN" (reviewer/fetch-pr url token))))))
 
+(deftest repository-review
+  (is (= {:repository true :repo "org/app"} (reviewer/parse-target "https://github.com/org/app/")))
+  (is (= (reviewer/parse-pr url) (reviewer/parse-target url)))
+  (doseq [bad ["https://github.com/org/.." "https://github.com/org/app?ref=main"
+               "https://user@github.com/org/app" "https://github.com/org/app/tree/main"]]
+    (is (thrown? clojure.lang.ExceptionInfo (reviewer/parse-target bad))))
+  (let [job {:repo "org/app" :head (apply str (repeat 40 "a")) :branch "main"
+             :checks [{:name "lint" :findings [{:path "a.clj" :line 2 :column 12 :rule "unused-binding"}]}]}
+        analysis (reviewer/analyze-repo job [["a.clj" 1 ";;Fix"] ["a.clj" 2 "(defn new [arg] 2)"]
+                                             ["b.cljc" 1 ";;More"]] 2)
+        ready (merge job analysis {:approved [0]})]
+    (is (= [";; Fix" "(defn new [_arg] 2)"] (mapv :after (:suggestions analysis))))
+    (is (= 1 (:skipped analysis)))
+    (is (empty? (:suggestions (reviewer/analyze-repo job [] 50))))
+    (with-redefs [reviewer/send-request (fn [_] (is false "Unexpected write"))]
+      (doseq [invalid [(assoc ready :approved []) (assoc ready :preview "stale")]]
+        (is (thrown? clojure.lang.ExceptionInfo (reviewer/create-pr! "token" invalid))))
+      (doseq [change [{:branch "other"} {:head "moved"}]]
+        (with-redefs [reviewer/fetch-repo (fn [& _] (merge job change))]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"branch changed"
+                                (reviewer/create-pr! "token" ready))))))))
+
 (deftest read-all-files
   (let [root "https://api.github.com/repos/example/my.repo-1/pulls/42"
         first-page (mapv #(hash-map :filename (str % ".txt")) (range 100))
@@ -72,7 +94,10 @@
                     (is (= ["Bearer token"] (.allValues (.headers request) "Authorization")))
                     (is (.isPresent (.timeout request)))
                     (swap! requests conj (str (.uri request)))
-                    [200 (json/write-str (case (count @requests) 1 open-pr 2 first-page 3 [last-file]))])]
+                    [200 (json/write-str (case (count @requests)
+                                           1 open-pr
+                                           2 (map #(assoc % :patch "ignored" :sha "unused") first-page)
+                                           3 [(assoc last-file :blob_url "unused")]))])]
       (is (= {:head "abc" :base "def" :repo "example/my.repo-1" :path "/repos/example/my.repo-1/pulls/42"
                     :files (conj first-page last-file)}
              (reviewer/fetch-pr (str url "/") "token")))
@@ -137,6 +162,9 @@
         (is (= 2 (:duplicate result)))
         (is (= 1 (:skipped result)))
         (is (= ["per_page=100&page=1" "per_page=100&page=2"] @pages))))
+    (with-redefs [reviewer/send-request (fn [_] [200 (json/write-str existing)])]
+      (let [selected [{:path "a.cljc" :line 1 :before ";;Fix" :after ";; Fix"}]]
+        (is (= (set selected) (#'reviewer/existing-comments "token" "/pr" "abc" selected)))))
     (with-redefs [reviewer/send-request (fn [_] [200 (json/write-str (take 5 existing))])]
       (is (= {:suggestions [] :duplicate 5 :skipped 1}
              (dissoc (reviewer/analyze "token" (assoc pr :files files) 5) :preview))))))

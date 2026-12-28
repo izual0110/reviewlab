@@ -39,6 +39,7 @@
                                   (git! target nil args)))]
         (git! source nil ["bundle" "create" bundle "HEAD"])
         (jobs/fetch-source! dir "secret" job)
+        (is (= [["app.clj" 1 ";;TODO"]] (#'jobs/repository-lines dir head)))
         (is (not (.exists (io/file dir "app.clj"))))
         (is (= "true" (git! dir nil ["rev-parse" "--is-bare-repository"])))
         (is (= head (git! dir nil ["rev-parse" "FETCH_HEAD"])))
@@ -82,7 +83,12 @@
           (is (= "invalid report" (:status (reports/store! dir {:name "lint" :status "passed" :output "{"}))))
           (#'jobs/save! queue {:id id :created now :status "ready" :managed true :finished now
                               :settings {:retention {:source-days 1 :report-days 30}} :checks [check]})
-          (jobs/expire! queue (+ now day -1))
+          (is (not (contains? (first (jobs/history queue)) :expires-at)))
+          (let [ahead (+ now day)]
+            (swap! (:index queue) assoc-in [:entries id :summary :updated] ahead)
+            (is (< ahead (:updated (#'jobs/save! queue (jobs/lookup queue id))))))
+          (with-redefs [jobs/lookup (fn [& _] (is false "Read before expiry"))]
+            (jobs/expire! queue (+ now day -1)))
           (is (.exists source))
           (jobs/expire! queue (+ now day))
           (is (not (.exists source)))
@@ -93,7 +99,56 @@
           (is (nil? (jobs/report queue id "sast")))
           (is (not (.exists (io/file dir "reports"))))
           (is (true? (:reports-expired (jobs/lookup queue id))))
+          (with-redefs [jobs/lookup (fn [& _] (is false "Read after cleanup"))]
+            (jobs/expire! queue (+ now (* 31 day))))
           (is (= [check] (:checks (jobs/lookup queue id)))))))))
+
+(deftest legacy-history-index
+  (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})
+        id (str (random-uuid))
+        now (System/currentTimeMillis)
+        job {:id id :created now :updated now :status "ready" :managed true :finished now
+             :source-expired true :settings {:retention {:report-days 1}} :files [{:filename "private.clj"}]}]
+    (.mkdirs (io/file (:workdir defaults) id "reports"))
+    (with-open [db (config/open-db defaults)]
+      (.put db (.getBytes (str "job/" id) "UTF-8") (.getBytes (pr-str job) "UTF-8"))
+      (let [queue (jobs/start db defaults nil)]
+        (.close (:worker queue))
+        (is (= job (jobs/lookup queue id)))
+        (is (some? (.get db (.getBytes (str "summary/" id) "UTF-8"))))))
+    (with-open [db (config/open-db defaults)]
+      (let [queue (with-redefs [reports/next-expiry (fn [_] (is false "Rebuilt an existing summary"))]
+                    (jobs/start db defaults nil))]
+        (with-open [_worker (:worker queue)]
+          (is (= [(select-keys job [:id :created :updated :status])] (jobs/history queue)))
+          (jobs/expire! queue (+ now 86400000))
+          (is (:reports-expired (jobs/lookup queue id))))))))
+
+(deftest paged-history
+  (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})
+        save (fn [queue id] (#'jobs/save! queue {:id id :created 1 :status "ready"}))]
+    (with-open [db (config/open-db defaults)]
+      (let [queue (jobs/start db defaults nil)]
+        (with-open [_worker (:worker queue)]
+          (is (= 0 (:size (jobs/history-page queue {}))))
+          (doseq [n (range 101)] (save queue (format "%03d" n)))
+          (let [first-page (jobs/history-page queue {})
+                second-page (jobs/history-page queue {:start (:older first-page)})
+                last-page (jobs/history-page queue {:start (:older second-page)})
+                known (mapv (fn [[_ job]] [(:id job) (:updated job)]) (:changes first-page))]
+            (is (= [50 50 1] (mapv :size [first-page second-page last-page])))
+            (is (= (map :id (jobs/history queue))
+                   (map (comp :id second) (mapcat :changes [first-page second-page last-page]))))
+            (is (nil? (:older last-page)))
+            (is (= (:older first-page) (:newer last-page)))
+            (is (nil? (:newer second-page)))
+            (is (empty? (:changes (jobs/history-page queue {:known known}))))
+            (let [updated (save queue "100")]
+              (is (= [[0 updated]] (:changes (jobs/history-page queue {:known known})))))
+            (save queue "101")
+            (let [changes (:changes (jobs/history-page queue {:known known}))]
+              (is (= "101" (:id (second (first changes)))))
+              (is (= [2 1] (nth changes 2))))))))))
 
 (deftest restart-queue
   (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})
@@ -123,6 +178,55 @@
           (is (= 3 (count (jobs/history queue))))
           (is (= 4 (count (:checks (jobs/lookup queue "queued")))))
           (is (not (.contains (pr-str (jobs/lookup queue "queued")) "secret"))))))))
+
+(deftest publication-does-not-block-reports
+  (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})
+        id (str (random-uuid))
+        dir (io/file (:workdir defaults) id)
+        started (promise)
+        resume (promise)
+        calls (atom 0)]
+    (.mkdirs (io/file dir "reports"))
+    (with-open [db (config/open-db defaults)]
+      (let [queue (jobs/start db defaults "secret")]
+        (with-open [_worker (:worker queue)]
+          (#'jobs/save! queue {:id id :status "ready" :preview "v1" :suggestions [{}]
+                              :managed true :finished (System/currentTimeMillis) :source-expired true
+                              :settings {:retention {:report-days 1}}
+                              :checks [(reports/store! dir {:name "tests" :status "passed" :output "ok"})]})
+          (with-redefs [reviewer/fetch-pr (fn [_ _] {})
+                        reviewer/analyze (fn [& _] {})
+                        reviewer/publish! (fn [& _]
+                                            (swap! calls inc)
+                                            (deliver started true)
+                                            (deref resume 5000 nil)
+                                            1)]
+            (let [publish #(jobs/approve! queue {:id id :preview "v1" :approved [0]})
+                  result (future (publish))]
+              (try
+                (is (true? (deref started 2000 false)))
+                (is (= "publishing" (:status (jobs/lookup queue id))))
+                (is (= "ok" (deref (future (jobs/expire! queue Long/MAX_VALUE)
+                                           (jobs/report queue id "tests")) 2000 :blocked)))
+                (finally (deliver resume true)))
+              (is (= "published" (:status @result)))
+              (is (thrown? clojure.lang.ExceptionInfo (publish)))
+              (is (= 1 @calls))
+              (jobs/expire! queue Long/MAX_VALUE)
+              (is (nil? (jobs/report queue id "tests"))))))))))
+
+(deftest check-progress-writes
+  (let [kinds [:tests :lint :sast :dast]
+        job {:id "progress" :settings {:analysis (zipmap kinds (repeat {:enabled true}))}}
+        writes (atom [])]
+    (.mkdir (io/file *root* "work"))
+    (with-redefs [jobs/fetch-source! (fn [& _])
+                  runner/check! (fn [_ label _] {:name label :status "unavailable"})]
+      (#'jobs/checks! {:workdir (io/file *root* "work")} nil job
+                      (fn [& kvs] (swap! writes conj (apply hash-map kvs))))
+      (is (= 7 (count @writes)))
+      (is (= [0 1 2 3 4] (map count (keep :checks @writes))))
+      (is (= (mapv name kinds) (mapv :name (last (keep :checks @writes))))))))
 
 (deftest cleanup-after-fetch-error
   (let [job {:id "failed-fetch"}]

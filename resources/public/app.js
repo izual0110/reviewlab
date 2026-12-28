@@ -157,7 +157,7 @@ function approvedIndices(job) {
 function updatePublish(job) {
   const count = approvedIndices(job).length;
   publish.disabled = count === 0;
-  publish.textContent = `Publish review (${count})`;
+  publish.textContent = `${job.repository ? 'Create PR' : 'Publish review'} (${count})`;
 }
 
 function renderSuggestions(job) {
@@ -204,7 +204,9 @@ function renderSuggestions(job) {
   publish.hidden = !editable;
   if (editable) updatePublish(job);
   byId('suggestion-count').textContent = suggestions.length;
-  byId('review-status').textContent = `${suggestions.length ? '' : 'No new suggestions. '}Duplicates: ${duplicate} · Skipped: ${skipped}`;
+  byId('review-status').textContent = job.repository
+    ? `${suggestions.length ? '' : 'No fixable findings. '}Skipped: ${skipped}`
+    : `${suggestions.length ? '' : 'No new suggestions. '}Duplicates: ${duplicate} · Skipped: ${skipped}`;
 }
 
 const publish = byId('publish');
@@ -213,6 +215,7 @@ const active = job => ['queued', 'running', 'publishing'].includes(job.status);
 const pending = new Set();
 const approvalErrors = new Map();
 let jobs = [];
+let pageStart = null;
 let selected = null;
 let current = null;
 let generation = 0;
@@ -224,8 +227,17 @@ function titleOf(job) {
   return match ? `${job.repo || match[1]} #${match[2]}` : job.repo || job.url;
 }
 
+function openPage(start, id = null) {
+  selectionVersion++;
+  pageStart = start;
+  jobs = [];
+  byId('pages').hidden = true;
+  select(id);
+  byId('pr-status').textContent = 'Loading reviews…';
+  refresh();
+}
+
 function renderHistory() {
-  byId('job-count').textContent = jobs.length;
   const list = byId('jobs');
   const rows = new Map(Array.from(list.children, row => [row.dataset.id, row]));
   jobs.forEach((job, index) => {
@@ -233,16 +245,18 @@ function renderHistory() {
     if (!row) {
       row = document.createElement('button');
       row.dataset.id = job.id;
+      const date = new Date(job.created).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
+      row.append(span('subject', titleOf(job)), stateLabel(job.status), span('date', date));
       row.onclick = () => {
         selectionVersion++;
         select(job.id);
         refresh(true);
       };
     }
-    row.setAttribute('aria-pressed', job.id === selected);
-    const state = stateLabel(job.status);
-    const date = new Date(job.created).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
-    row.replaceChildren(span('subject', titleOf(job)), state, span('date', date));
+    const pressed = String(job.id === selected);
+    if (row.getAttribute('aria-pressed') !== pressed) row.setAttribute('aria-pressed', pressed);
+    const state = row.children[1];
+    if (state.dataset.state !== job.status) state.replaceWith(stateLabel(job.status));
     if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
     rows.delete(job.id);
   });
@@ -283,6 +297,7 @@ function renderApplied({ execution, retention, analysis, review } = {}) {
 }
 
 function renderJob(job) {
+  const filesChanged = current?.id !== job.id || (!current.files && job.files);
   const checksChanged = current?.id !== job.id || current['reports-expired'] !== job['reports-expired'] ||
     JSON.stringify(current.checks) !== JSON.stringify(job.checks);
   current = job;
@@ -293,22 +308,27 @@ function renderJob(job) {
   byId('state').textContent = job.status;
   byId('state').dataset.state = job.status;
   byId('job-url').textContent = job.url;
-  byId('branches').textContent = [job.base && `Base: ${job.base}`, job.head && `Head: ${job.head}`].filter(Boolean).join('\n');
+  byId('branches').textContent = [job.branch && `Default branch: ${job.branch}`, job.base && `Base: ${job.base}`, job.head && `Head: ${job.head}`].filter(Boolean).join('\n');
   renderApplied(job.settings ?? {});
   byId('expiry').textContent = job['reports-expired'] ? 'Reports expired' : '';
   let progress = job.stage || '';
-  if (pending.has(job.id)) progress = 'Publishing suggestions…';
-  else if (job.status === 'published') progress = `Published suggestions: ${job.published ?? job.suggestions?.length ?? 0}`;
+  const pull = byId('created-pr');
+  pull.hidden = !job['pull-url'];
+  if (!pull.hidden) pull.href = job['pull-url'];
+  if (pending.has(job.id)) progress = job.repository ? 'Creating pull request…' : 'Publishing suggestions…';
+  else if (job.status === 'published') progress = job.repository ? `Fixes in PR: ${job.published}` : `Published suggestions: ${job.published ?? job.suggestions?.length ?? 0}`;
   else if (job.status === 'unknown') progress = 'Publication outcome unknown. Check GitHub before submitting again.';
   byId('progress').textContent = progress;
   byId('job-error').textContent = job.error || '';
   byId('approval-error').textContent = job.error ? '' : approvalErrors.get(job.id) || '';
   byId('file-panel').hidden = !job.files;
   byId('analysis').hidden = !job.suggestions;
-  renderFiles(job.files);
+  if (filesChanged) renderFiles(job.files ?? []);
   if (checksChanged) renderChecks(job);
   renderSuggestions(job);
-  if (!publish.hidden) byId('review-status').append(' Only approved suggestions will be published.');
+  if (!publish.hidden) byId('review-status').append(job.repository
+    ? ` Create a branch and pull request into ${job.branch} with approved fixes only.`
+    : ' Only approved suggestions will be published.');
   byId('detail').hidden = false;
 }
 
@@ -318,15 +338,26 @@ async function refresh(force = false) {
   const version = ++generation;
   let retry = false;
   try {
-    const result = await post('/api/queue', {});
+    const known = jobs.map(job => [job.id, job.updated]);
+    const result = await post('/api/queue', { start: pageStart, known });
     if (version !== generation) return;
-    jobs = result.jobs;
+    const next = jobs.slice(0, result.size);
+    for (const [index, change] of result.changes) {
+      next[index] = typeof change === 'number' ? jobs[change] : change;
+    }
+    jobs = next;
+    byId('job-count').textContent = result.total;
+    byId('pages').hidden = !pageStart && !result.older;
+    byId('newer').disabled = !pageStart;
+    byId('older').disabled = !result.older;
+    byId('newer').onclick = () => openPage(result.newer);
+    byId('older').onclick = () => openPage(result.older);
     byId('queue-error').textContent = '';
     let summary = jobs.find(job => job.id === selected);
     if (!summary) {
       summary = jobs[0];
       select(summary?.id ?? null);
-    } else renderHistory();
+    } else if (result.changes.length) renderHistory();
     if (!summary) return;
     if (current && current.updated > summary.updated) {
       jobs[jobs.indexOf(summary)] = current;
@@ -336,14 +367,14 @@ async function refresh(force = false) {
     }
     const unchanged = current && current.updated === summary.updated && current.status === summary.status &&
       (!summary.head || current.head === summary.head);
-    if (!force && unchanged && !active(current)) return;
+    if (!force && unchanged) return;
     if (!unchanged) publish.hidden = true;
     const job = await post('/api/job', { id: selected });
     if (version !== generation) return;
     if (job.id !== selected || job.updated < summary.updated) throw new Error('Review changed. Refresh to load the latest version.');
     if (job.status !== 'ready') approvalErrors.delete(job.id);
     jobs[jobs.indexOf(summary)] = job;
-    renderHistory();
+    if (job.status !== summary.status) renderHistory();
     renderJob(job);
   } catch (error) {
     if (version !== generation) return;
@@ -365,12 +396,15 @@ publish.onclick = async () => {
   if (!approved.length) return;
   const issues = (job.checks ?? []).filter(check => !['passed', 'disabled'].includes(check.status));
   const warning = issues.length ? issues.map(check => `${check.name}: ${check.status}`).join(' · ') + '\n\n' : '';
-  if (!window.confirm(`${warning}Publish ${approved.length} approved suggestion(s) to ${job.url} as a GitHub COMMENT review only?\n\nThis does not approve the pull request or apply changes.`)) return;
+  const action = job.repository
+    ? `Commit ${approved.length} approved fix(es) to a new branch in ${job.repo} and open a pull request into ${job.branch}?\n\nThis may trigger CI. It will not merge the pull request.`
+    : `Publish ${approved.length} approved suggestion(s) to ${job.url} as a GitHub COMMENT review only?\n\nThis does not approve the pull request or apply changes.`;
+  if (!window.confirm(warning + action)) return;
   const { id, preview } = job;
   pending.add(id);
   renderJob(job);
   try {
-    const updated = await post('/api/approve', { id, preview, approved });
+    const updated = await post('/api/approve', { id, preview, approved, action: job.repository ? 'create-pr' : 'comment' });
     if (updated.id !== id) throw new Error('Publication outcome unknown.');
     pending.delete(id);
     if (selected === id && (!current || current.updated <= updated.updated)) renderJob(updated);
@@ -396,8 +430,8 @@ lookup.addEventListener('submit', async event => {
     const job = await post('/api/queue', { url: url.value.trim() });
     if (!job.id) throw new Error('The server returned an invalid job.');
     url.value = '';
-    if (version === selectionVersion) select(job.id);
-    refresh();
+    if (version === selectionVersion) openPage(null, job.id);
+    else refresh();
   } catch (error) {
     byId('pr-error').textContent = error.message;
   } finally {
