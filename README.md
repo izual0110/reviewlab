@@ -87,10 +87,13 @@ unit tests, not Docker checks. Disable all checks for diff-only reviews or run
    For a matching clj-kondo `unused-binding` location on a simple single-argument
    `defn` line, Reviewlab suggests prefixing the unused argument with `_`.
    It never uses a tool's message as replacement code. Other findings are advisory.
-4. **Approve** asks for confirmation, checks the preview, existing comments and
-   both SHAs again, then posts one `COMMENT` review. It does not approve the PR,
-   apply changes, or send check logs. If the outcome is unknown, check GitHub
-   before queueing another review.
+4. Choose **Approve** or **Reject** for each suggestion. Nothing is selected by
+   default. You can change decisions until publication. They are local to the
+   page and reset on reload. Neither button writes to GitHub.
+5. **Publish review (N)** asks for confirmation, rechecks the full preview,
+   existing comments and both SHAs, then posts only the approved suggestions in
+   one `COMMENT` review. It does not approve the PR, apply changes or send logs.
+   If the outcome is unknown, check GitHub before queueing another review.
 
 RocksDB stores job status, timestamps, revisions, file metadata, settings, check
 results, suggestions and publication state. After restart, queued work resumes;
@@ -121,8 +124,8 @@ Never publish raw logs to GitHub.
 
 `clojure.tools.logging` uses SLF4J and Logback. `clojure -M:web` writes to
 stderr and `data/logs/reviewlab.log`. Logback rotates files daily (UTC) or at
-10 MB and keeps up to 14 days of compressed archives (100 MB total). Tests use
-stderr only. The default level is `INFO`. Use `LOG_LEVEL=DEBUG clojure -M:web`
+10 MB and keeps up to 14 days of compressed archives (100 MB total). Tests log to stderr only.
+The default log level is `INFO`. Use `LOG_LEVEL=DEBUG clojure -M:web`
 for diagnostics. Filter by `job=<id>` to follow a review.
 
 ## Configuration
@@ -144,10 +147,6 @@ Opening the database creates both directories. `save!` replaces the repository's
 EDN overrides; use `{}` to restore defaults. Only analysis flags, the review
 limit, execution limits, allowed profile and report retention can be overridden.
 Keep `GITHUB_TOKEN` in the server environment.
-
-On JDK 27, RocksDB JNI can trigger a native access warning. To explicitly
-allow native access for classpath libraries in the test process, run
-`clojure -J--enable-native-access=ALL-UNNAMED -M:test`.
 
 ## Development
 

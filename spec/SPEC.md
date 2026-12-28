@@ -8,7 +8,7 @@ This specification defines the target deployment and review workflow. The **web 
 
 | Area | Required behavior | Missing or not yet verified |
 | --- | --- | --- |
-| Web UI | Queue, history, live progress, changed files, check logs, findings, before/after suggestions, settings | No per-suggestion selection. Browser workflow still needs an end-to-end check. |
+| Web UI | Queue, history, live progress, changed files, check logs, findings, before/after suggestions, settings | Browser workflow still needs an end-to-end check. |
 | GitHub | Pagination, duplicate filtering, revision checks, one inline review | Publication tested with stubbed responses, not confirmed on a disposable GitHub PR. |
 | Git | Bare fetch, verify the head, stream an archive per check | Verify both Git object formats. No submodules or Git LFS objects. |
 | Storage | RocksDB queue, settings and results; expiring reports on disk | No expiration of RocksDB history. No automatic cleanup of legacy layouts. |
@@ -33,7 +33,7 @@ All routes below use same-origin `POST` with `Content-Type: application/json`. T
 | `/api/queue` | `{url}` creates a job (202); `{}` lists summaries, newest first. |
 | `/api/job` | `{id}` returns the stored job, including settings, revisions, files, checks and suggestions when available. |
 | `/api/report` | `{id, name}` returns the stored check output. Unknown or expired reports return 404. |
-| `/api/approve` | `{id, preview}` requests publication of the whole displayed batch. Inspect the returned job status to determine the outcome. |
+| `/api/approve` | `{id, preview, approved}` requests publication of a nonempty, strictly increasing array of zero-based suggestion indices. Missing or invalid selections are rejected. Inspect the returned job status to determine the outcome. |
 | `/api/repos` | `{}` lists repository names from GitHub, history and saved settings. `github: false` indicates local results only. |
 | `/api/settings` | `{repo}` loads effective settings; `{repo, settings}` replaces overrides. An empty settings object restores defaults. |
 
@@ -87,7 +87,7 @@ Keep distinct findings in file and patch order. Apply `:review :max-suggestions`
 - `skipped`: eligible files missing a patch plus distinct findings over the limit.
 - `published`: comments confirmed by HTTP 200. Do not imply success when the result is unknown.
 
-**Approve** confirms the entire preview, not the PR. Bind the preview to the PR path, head, base and pending suggestions. Re-fetch files and comments and recompute using stored check findings and the original limit. Do not rerun checks. Reject an empty or changed preview. Immediately before posting, recheck open state and both SHAs. This is not atomic. Send one `POST /reviews` with `event: COMMENT`; never retry the POST or fall back to individual comments.
+**Approve** and **Reject** are reversible, page-local choices for each suggestion. Nothing is approved by default. **Publish review (N)** confirms only the approved suggestions, not the PR. Bind the preview to the PR path, head, base and pending suggestions. Re-fetch files and comments and recompute using stored check findings and the original limit. Do not rerun checks. Reject an empty or changed preview before selecting comments by index from the recomputed list. Immediately before posting, recheck open state and both SHAs. This is not atomic. Send one `POST /reviews` with `event: COMMENT`; never retry the POST or fall back to individual comments.
 
 ### Acceptance fixture
 
@@ -138,6 +138,6 @@ Run `clojure -M:test` for regression coverage. Stubbed GitHub writes and contain
 
 ### Not implemented or committed to the MVP
 
-Individual suggestion approval, additional language profiles, full security scanning, AI review, webhooks, multi-user authentication and automatic removal of database history are not part of the current workflow. Do not treat these as available capabilities.
+Additional language profiles, full security scanning, AI review, webhooks, multi-user authentication and automatic removal of database history are not part of the current workflow. Do not treat these as available capabilities.
 
 [Pull request files](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files) · [Review comments](https://docs.github.com/en/rest/pulls/comments#list-review-comments-on-a-pull-request) · [Create a review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)

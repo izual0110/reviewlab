@@ -119,7 +119,7 @@
                                 (do (reset! payload (request-json req)) [200 "{}"]))))]
               (let [[status {:keys [id]}] (post "/api/queue" input)
                     result (await-job post id)
-                    approval {:id id :preview (:preview result)}]
+                    approval {:id id :preview (:preview result) :approved [1]}]
                 (is (= 202 status))
                 (is (= "ready" (:status result)))
                 (is (not (.exists (io/file (:workdir defaults) id "source"))))
@@ -138,14 +138,18 @@
                        (select-keys result [:head :base :files :skipped :duplicate :suggestions])))
                 (is (every? #(= "GET" (first %)) @calls))
                 (is (= 400 (first (post "/api/approve" (assoc approval :preview "stale")))))
-                (is (= {:status "published" :published 2}
-                       (select-keys (second (post "/api/approve" approval)) [:status :published])))
+                (is (= 400 (first (post "/api/approve" (dissoc approval :approved)))))
+                (doseq [invalid [[] [1 1] [1 0] [-1] [2] [0.5] ["1"] true]]
+                  (is (= 400 (first (post "/api/approve" (assoc approval :approved invalid))))))
+                (is (nil? @payload))
+                (is (= {:status "published" :published 1 :approved [1]}
+                       (select-keys (second (post "/api/approve" approval)) [:status :published :approved])))
                 (is (= 400 (first (post "/api/approve" approval))))
                 (is (= "COMMENT" (:event @payload)))
-                (is (= (first (reviewer/suggestions file)) (first (:comments @payload))))
+                (is (= 1 (count (:comments @payload))))
                 (is (= {:path "app.clj" :line 2 :side "RIGHT"
                         :body "Mark the unused argument with an underscore.\n\n```suggestion\n(defn foo [_arg] 2)\n```"}
-                       (second (:comments @payload))))
+                       (first (:comments @payload))))
                 (is (= [["GET" root] ["POST" (str root "/reviews")]] (take-last 2 @calls)))
                 (is (= 1 (count (filter #(= "POST" (first %)) @calls))))))
             (with-redefs [reviewer/send-request (fn [_] [403 "secret"])]

@@ -171,14 +171,14 @@
      :duplicate (+ (- (count all) (count unique)) (- (count selected) (count pending)))
      :skipped (+ missing (- (count unique) (count selected)))}))
 
-(defn publish! [token {:keys [path head base]} {:keys [suggestions preview]} confirmation]
-  (when-not (and (seq suggestions) (= preview confirmation))
+(defn publish! [token {:keys [path head base]} {:keys [suggestions preview]} confirmation approved]
+  (when-not (and (seq suggestions) (seq approved) (= preview confirmation))
     (fail "Suggestions changed. Analyze the pull request again."))
   (let [current (get-json token path)]
     (when-not (and (= "open" (:state current)) (= head (get-in current [:head :sha]))
                    (= base (get-in current [:base :sha])))
       (fail "Pull request changed. Analyze it again.")))
-  (let [payload (review head (map inline-comment suggestions))
+  (let [payload (review head (map inline-comment (mapv suggestions approved)))
         post (-> (request token (str path "/reviews"))
                  (.header "Content-Type" "application/json")
                  (.POST (HttpRequest$BodyPublishers/ofString (json/write-str payload)))
@@ -187,7 +187,7 @@
                       (catch Exception _
                         (throw (ex-info "Publication outcome unknown." {::unknown true}))))]
     (check-response post response)
-    (count suggestions)))
+    (count approved)))
 
 ;;Intentional review sample: missing space, unused argument and debug print.
 (comment

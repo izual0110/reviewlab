@@ -199,18 +199,22 @@
       (.scheduleWithFixedDelay worker ^Runnable #(expire! queue (System/currentTimeMillis)) 0 1 TimeUnit/HOURS)
       queue)))
 
-(defn approve! [{:keys [db token] :as queue} id preview]
+(defn approve! [{:keys [db token] :as queue} id preview approved]
   (locking db
-    (let [job (lookup queue id)]
-      (when-not (and (= "ready" (:status job)) (seq (:suggestions job)) (= preview (:preview job)))
+    (let [job (assoc (lookup queue id) :approved approved)]
+      (when-not (and (= "ready" (:status job)) (string? preview) (= preview (:preview job)))
         (throw (ex-info "Invalid approval." {::reviewer/reason "This review is not ready or the preview changed."})))
-      (log/infof "job=%s repo=%s publishing review" id (:repo job))
+      (when-not (and (vector? approved) (seq approved)
+                     (every? #(and (nat-int? %) (< % (count (:suggestions job)))) approved)
+                     (apply < approved))
+        (throw (ex-info "Invalid selection." {::reviewer/reason "Select suggestions from the current preview."})))
+      (log/infof "job=%s repo=%s publishing %d suggestions" id (:repo job) (count approved))
       (save! queue (assoc job :status "publishing"))
       (let [result (try
                      (let [pr (reviewer/fetch-pr (:url job) token)
                            analysis (reviewer/analyze token (assoc pr :checks (:checks job))
-                                                                                 (get-in job [:settings :review :max-suggestions] 5))]
-                       (assoc job :status "published" :published (reviewer/publish! token pr analysis preview)))
+                                                      (get-in job [:settings :review :max-suggestions] 5))]
+                       (assoc job :status "published" :published (reviewer/publish! token pr analysis preview approved)))
                      (catch Exception e
                        (if (::reviewer/unknown (ex-data e))
                          (assoc job :status "unknown")

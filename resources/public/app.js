@@ -149,10 +149,26 @@ function renderChecks({ id, checks = [], 'reports-expired': expired }) {
   }
 }
 
-function renderSuggestions({ suggestions = [], duplicate = 0, skipped = 0 }) {
+function approvedIndices(job) {
+  const choices = decisions.get(job.id);
+  return job.suggestions.flatMap((_, i) => choices?.[i] === 'Approve' ? [i] : []);
+}
+
+function updatePublish(job) {
+  const count = approvedIndices(job).length;
+  publish.disabled = count === 0;
+  publish.textContent = `Publish review (${count})`;
+}
+
+function renderSuggestions(job) {
+  const { suggestions = [], duplicate = 0, skipped = 0 } = job;
+  const editable = canPublish(job);
+  if (job.status !== 'ready' || decisions.get(job.id)?.preview !== job.preview) decisions.delete(job.id);
+  if (editable && !decisions.has(job.id)) decisions.set(job.id, { preview: job.preview });
+  const choices = decisions.get(job.id);
   const list = byId('suggestions');
   list.replaceChildren();
-  for (const { path, line, before, after, rule } of suggestions) {
+  for (const [index, { path, line, before, after, rule }] of suggestions.entries()) {
     const item = document.createElement('li');
     item.append(span('name', `${path}:${line}`));
     if (rule) item.append(span('rule', `Rule: ${rule}`));
@@ -162,13 +178,37 @@ function renderSuggestions({ suggestions = [], duplicate = 0, skipped = 0 }) {
       code.textContent = text;
       item.append(code);
     }
+    if (editable) {
+      const controls = document.createElement('div');
+      controls.className = 'stats';
+      controls.setAttribute('role', 'group');
+      controls.setAttribute('aria-label', `${path}:${line}`);
+      for (const label of ['Approve', 'Reject']) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.setAttribute('aria-pressed', choices[index] === label);
+        button.onclick = () => {
+          choices[index] = label;
+          for (const option of controls.children) option.setAttribute('aria-pressed', option === button);
+          updatePublish(job);
+        };
+        controls.append(button);
+      }
+      item.append(controls);
+    } else if (job.status === 'published') {
+      item.append(span('status', !job.approved || job.approved.includes(index) ? 'Published' : 'Not published'));
+    }
     list.append(item);
   }
+  publish.hidden = !editable;
+  if (editable) updatePublish(job);
   byId('suggestion-count').textContent = suggestions.length;
   byId('review-status').textContent = `${suggestions.length ? '' : 'No new suggestions. '}Duplicates: ${duplicate} · Skipped: ${skipped}`;
 }
 
-const approve = byId('approve');
+const publish = byId('publish');
+const decisions = new Map();
 const active = job => ['queued', 'running', 'publishing'].includes(job.status);
 const pending = new Set();
 const approvalErrors = new Map();
@@ -216,11 +256,11 @@ function select(id) {
   byId('detail').hidden = true;
   byId('metadata').open = false;
   byId('pr-status').textContent = id ? 'Loading review…' : 'No reviews yet.';
-  approve.hidden = true;
+  publish.hidden = true;
   renderHistory();
 }
 
-function canApprove(job) {
+function canPublish(job) {
   return job?.status === 'ready' && job.suggestions?.length > 0 && job.preview != null &&
     !pending.has(job.id) && !approvalErrors.has(job.id);
 }
@@ -266,8 +306,7 @@ function renderJob(job) {
   renderFiles(job.files);
   if (checksChanged) renderChecks(job);
   renderSuggestions(job);
-  approve.hidden = !canApprove(job);
-  if (!approve.hidden) byId('review-status').append(' Approve posts comments only. It does not approve the pull request.');
+  if (!publish.hidden) byId('review-status').append(' Only approved suggestions will be published.');
   byId('detail').hidden = false;
 }
 
@@ -296,7 +335,7 @@ async function refresh(force = false) {
     const unchanged = current && current.updated === summary.updated && current.status === summary.status &&
       (!summary.head || current.head === summary.head);
     if (!force && unchanged && !active(current)) return;
-    if (!unchanged) approve.hidden = true;
+    if (!unchanged) publish.hidden = true;
     const job = await post('/api/job', { id: selected });
     if (version !== generation) return;
     if (job.id !== selected || job.updated < summary.updated) throw new Error('Review changed. Refresh to load the latest version.');
@@ -309,7 +348,7 @@ async function refresh(force = false) {
     retry = true;
     byId('queue-error').textContent = error.message;
     byId('pr-status').textContent = '';
-    approve.hidden = true;
+    publish.hidden = true;
   } finally {
     if (version === generation && (retry || jobs.some(active))) {
       timer = setTimeout(() => refresh(retry), retry ? 5000 : 2000);
@@ -317,17 +356,19 @@ async function refresh(force = false) {
   }
 }
 
-approve.onclick = async () => {
+publish.onclick = async () => {
   const job = current;
-  if (approve.hidden || !canApprove(job)) return;
+  if (publish.hidden || !canPublish(job)) return;
+  const approved = approvedIndices(job);
+  if (!approved.length) return;
   const issues = (job.checks ?? []).filter(check => !['passed', 'disabled'].includes(check.status));
   const warning = issues.length ? issues.map(check => `${check.name}: ${check.status}`).join(' · ') + '\n\n' : '';
-  if (!window.confirm(`${warning}Publish ${job.suggestions.length} suggestion(s) to ${job.url} as a GitHub COMMENT review only?\n\nThis does not approve the pull request or apply changes.`)) return;
+  if (!window.confirm(`${warning}Publish ${approved.length} approved suggestion(s) to ${job.url} as a GitHub COMMENT review only?\n\nThis does not approve the pull request or apply changes.`)) return;
   const { id, preview } = job;
   pending.add(id);
   renderJob(job);
   try {
-    const updated = await post('/api/approve', { id, preview });
+    const updated = await post('/api/approve', { id, preview, approved });
     if (updated.id !== id) throw new Error('Publication outcome unknown.');
     pending.delete(id);
     if (selected === id && (!current || current.updated <= updated.updated)) renderJob(updated);

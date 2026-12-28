@@ -159,12 +159,12 @@
         result {:preview "id" :suggestions [{:path "app.clj" :line 1 :after ";; Fix"}]}
         posts (atom 0)]
     (with-redefs [reviewer/send-request (fn [_] (is false "Unexpected request"))]
-      (is (thrown? clojure.lang.ExceptionInfo (reviewer/publish! "token" pr result "stale")))
-      (is (thrown? clojure.lang.ExceptionInfo (reviewer/publish! "token" pr (assoc result :suggestions []) "id"))))
+      (is (thrown? clojure.lang.ExceptionInfo (reviewer/publish! "token" pr result "stale" [0])))
+      (is (thrown? clojure.lang.ExceptionInfo (reviewer/publish! "token" pr (assoc result :suggestions []) "id" [0]))))
     (doseq [metadata [(assoc open-pr :state "closed") (assoc open-pr :head {:sha "new"})
                       (assoc open-pr :base {:sha "new"})]]
       (with-redefs [reviewer/send-request (fn [req] (is (= "GET" (.method req))) [200 (json/write-str metadata)])]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"changed" (reviewer/publish! "token" pr result "id")))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"changed" (reviewer/publish! "token" pr result "id" [0])))))
     (doseq [[status message] [[403 #"403 publishing review.*Pull requests: Read and write"]
                                   [422 #"^GitHub HTTP 422$"] [nil #"outcome unknown"]]]
       (reset! posts 0)
@@ -174,7 +174,7 @@
                                               (do (swap! posts inc)
                                                   (if status [status "secret"]
                                                       (throw (java.net.http.HttpTimeoutException. "secret"))))))]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo message (reviewer/publish! "token" pr result "id")))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo message (reviewer/publish! "token" pr result "id" [0])))
         (is (= 1 @posts))))))
 
 (deftest github-publication-diagnostics
@@ -189,7 +189,7 @@
                         [200 (json/write-str open-pr)]
                         [403 (json/write-str {:message message :details "secret"})
                          {"x-github-request-id" ["ABCD:1234"] "x-ratelimit-remaining" ["42"]}]))]
-        (let [reason (try (reviewer/publish! "token" pr result "id")
+        (let [reason (try (reviewer/publish! "token" pr result "id" [0])
                           (catch clojure.lang.ExceptionInfo e (::reviewer/reason (ex-data e))))]
           (is (re-find expected reason))
           (is (not (re-find #"secret" reason))))))))
