@@ -140,6 +140,9 @@
         (is (= 2 (:duplicate result)))
         (is (= 1 (:skipped result)))
         (is (= ["per_page=100&page=1" "per_page=100&page=2"] @pages))))
+    (with-redefs [reviewer/send-request (fn [_] [200 (json/write-str existing)])]
+      (let [selected [{:path "a.cljc" :line 1 :before ";;Fix" :after ";; Fix"}]]
+        (is (= (set selected) (#'reviewer/existing-comments "token" "/pr" "abc" selected)))))
     (with-redefs [reviewer/send-request (fn [_] [200 (json/write-str (take 5 existing))])]
       (is (= {:suggestions [] :duplicate 5 :skipped 1}
              (dissoc (reviewer/analyze "token" (assoc pr :files files) 5) :preview))))))

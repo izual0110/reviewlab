@@ -148,13 +148,15 @@
           (fail "File count changed. Run again."))
         {:head (:sha head) :base (:sha base) :files files :path path :repo repo}))))
 
-(defn- existing-comments [token path head]
-  (loop [page 1, seen #{}]
-    (let [rows (get-json token (str path "/comments?per_page=100&page=" page))
-          matches (into seen (for [{:keys [original_commit_id original_line path side body]} rows
-                                   :when (= head original_commit_id)]
-                               {:path path :line original_line :side side :body body}))]
-      (if (= 100 (count rows)) (recur (inc page) matches) matches))))
+(defn- existing-comments [token path head selected]
+  (let [candidates (into {} (map (juxt inline-comment identity)) selected)]
+    (loop [page 1, seen #{}]
+      (let [rows (get-json token (str path "/comments?per_page=100&page=" page))
+            matches (into seen (keep (fn [{:keys [original_commit_id original_line path side body]}]
+                                       (when (= head original_commit_id)
+                                         (get candidates {:path path :line original_line :side side :body body})))
+                                     rows))]
+        (if (= 100 (count rows)) (recur (inc page) matches) matches)))))
 
 (defn analyze [token {:keys [path head base files checks]} limit]
   (let [unused (set (for [check checks :when (= "lint" (:name check))
@@ -166,8 +168,8 @@
         all (mapcat #(findings unused %) (remove #(str/blank? (:patch %)) eligible))
         unique (distinct all)
         selected (take limit unique)
-        seen (when (seq selected) (existing-comments token path head))
-        pending (filterv #(not (contains? seen (inline-comment %))) selected)
+        seen (if (seq selected) (existing-comments token path head selected) #{})
+        pending (filterv (complement seen) selected)
         ;; Bind confirmation to the exact PR revision and displayed changes.
         data (.getBytes (json/write-str [path head base pending]) StandardCharsets/UTF_8)]
     {:suggestions pending

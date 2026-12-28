@@ -44,14 +44,15 @@
       (reports/load-output (io/file (:workdir defaults) id) job name))))
 
 (defn expire! [{:keys [db defaults index] :as queue} now]
-  (doseq [[id {:keys [summary expires-at]}] @index
-          :when (and expires-at (<= expires-at now) (parse-uuid id)
-                     (not (#{"queued" "running" "publishing"} (:status summary))))]
+  (doseq [[id {:keys [expires-at]}] @index
+          :when (and expires-at (<= expires-at now) (parse-uuid id))]
     (try
       (locking db
-        (let [job (lookup queue id)
-              updated (reports/expire! (io/file (:workdir defaults) id) job now)]
-          (when (not= job updated) (save! queue updated))))
+        ;; Publication may have started since the index snapshot.
+        (when-not (#{"queued" "running" "publishing"} (get-in @index [id :summary :status]))
+          (let [job (lookup queue id)
+                updated (reports/expire! (io/file (:workdir defaults) id) job now)]
+            (when (not= job updated) (save! queue updated)))))
       (catch Exception e
         (log/errorf "job=%s cleanup failed: %s" id (.getName (class e)))))))
 
@@ -121,25 +122,23 @@
         source (io/file dir "source")
         settings (:settings job)
         spec (assoc (:execution settings) :profiles (:profiles defaults) :head (:head job) :job-id (:id job))]
-    (record! :stage "Fetching PR")
     (when-not (and (.mkdir dir) (.mkdir (io/file dir "reports")))
       (fetch-error "Cannot create job or reports directory in workdir."))
     (record! :managed true)
     (try
       (fetch-source! source token job)
-      (reduce (fn [checks kind]
-                (let [label (name kind)
-                      result (if (get-in settings [:analysis kind :enabled])
-                               (do (record! :stage (str "Running " label))
-                                   (reports/store! dir (runner/check! source label spec)))
-                               {:name label :status "disabled"})
-                      updated (conj checks result)]
-                  (log/logf (if (#{"passed" "disabled"} (:status result)) :info :warn)
-                            "job=%s check=%s status=%s duration-ms=%s"
-                            (:id job) label (:status result) (or (:duration result) "-"))
-                  (record! :checks updated)
-                  updated))
-              [] [:tests :lint :sast :dast])
+      (loop [checks [], [kind & more] [:tests :lint :sast :dast]]
+        (if kind
+          (let [label (name kind)
+                result (if (get-in settings [:analysis kind :enabled])
+                         (do (record! :checks checks :stage (str "Running " label))
+                             (reports/store! dir (runner/check! source label spec)))
+                         {:name label :status "disabled"})]
+            (log/logf (if (#{"passed" "disabled"} (:status result)) :info :warn)
+                      "job=%s check=%s status=%s duration-ms=%s"
+                      (:id job) label (:status result) (or (:duration result) "-"))
+            (recur (conj checks result) more))
+          (record! :checks checks)))
       (finally
         (reports/remove-tree! source)
         (record! :source-expired true)))))
@@ -151,12 +150,14 @@
       (record! :status "running" :stage "Loading pull request")
       (let [pr (reviewer/fetch-pr (:url job) token)
             settings (select-keys (config/for-repo db defaults (:repo pr))
-                                  [:analysis :execution :retention :review])]
+                                  [:analysis :execution :retention :review])
+            run-checks? (some :enabled (vals (:analysis settings)))]
         (record! :head (:head pr) :base (:base pr) :settings settings :checks []
+                 :stage (if run-checks? "Fetching PR" "Preparing suggestions")
                  :files (mapv #(select-keys % [:filename :status :additions :deletions]) (:files pr)))
-        (when (some :enabled (vals (:analysis settings)))
-          (checks! defaults token @progress record!))
-        (record! :stage "Preparing suggestions")
+        (when run-checks?
+          (checks! defaults token @progress record!)
+          (record! :stage "Preparing suggestions"))
         (let [analysis (reviewer/analyze token (assoc pr :checks (:checks @progress))
                                          (get-in settings [:review :max-suggestions]))]
           (save! queue (merge @progress analysis {:status "ready" :stage nil :finished (System/currentTimeMillis)}))))
@@ -187,7 +188,8 @@
         (.next it))
       (.status it))
     (let [worker (Executors/newSingleThreadScheduledExecutor)
-          queue {:db db :index index :defaults defaults :token token :worker worker}]
+          queue {:db db :index index :defaults defaults :token token :worker worker
+                 :publication-lock (Object.)}]
       (doseq [{:keys [id status]} (reverse (history queue))]
         (case status
           ("queued" "running" "waiting")
@@ -205,7 +207,7 @@
       (.scheduleWithFixedDelay worker ^Runnable #(expire! queue (System/currentTimeMillis)) 0 1 TimeUnit/HOURS)
       queue)))
 
-(defn approve! [{:keys [db token] :as queue} id preview approved]
+(defn- begin-publication! [{:keys [db] :as queue} id preview approved]
   (locking db
     (let [job (assoc (lookup queue id) :approved approved)]
       (when-not (and (= "ready" (:status job)) (string? preview) (= preview (:preview job)))
@@ -215,14 +217,18 @@
                      (apply < approved))
         (throw (ex-info "Invalid selection." {::reviewer/reason "Select suggestions from the current preview."})))
       (log/infof "job=%s repo=%s publishing %d suggestions" id (:repo job) (count approved))
-      (save! queue (assoc job :status "publishing"))
-      (let [result (try
-                     (let [pr (reviewer/fetch-pr (:url job) token)
-                           analysis (reviewer/analyze token (assoc pr :checks (:checks job))
-                                                      (get-in job [:settings :review :max-suggestions] 5))]
-                       (assoc job :status "published" :published (reviewer/publish! token pr analysis preview approved)))
-                     (catch Exception e
-                       (if (::reviewer/unknown (ex-data e))
-                         (assoc job :status "unknown")
-                         (assoc job :status "failed" :error (or (::reviewer/reason (ex-data e)) "Cannot publish review.")))))]
-        (save! queue result)))))
+      (save! queue (assoc job :status "publishing")))))
+
+(defn approve! [{:keys [db token publication-lock] :as queue} id preview approved]
+  (locking publication-lock
+    (let [job (begin-publication! queue id preview approved)
+          result (try
+                   (let [pr (reviewer/fetch-pr (:url job) token)
+                         analysis (reviewer/analyze token (assoc pr :checks (:checks job))
+                                                    (get-in job [:settings :review :max-suggestions] 5))]
+                     (assoc job :status "published" :published (reviewer/publish! token pr analysis preview approved)))
+                   (catch Exception e
+                     (if (::reviewer/unknown (ex-data e))
+                       (assoc job :status "unknown")
+                       (assoc job :status "failed" :error (or (::reviewer/reason (ex-data e)) "Cannot publish review.")))))]
+      (locking db (save! queue result)))))

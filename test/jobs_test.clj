@@ -131,6 +131,55 @@
           (is (= 4 (count (:checks (jobs/lookup queue "queued")))))
           (is (not (.contains (pr-str (jobs/lookup queue "queued")) "secret"))))))))
 
+(deftest publication-does-not-block-reports
+  (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})
+        id (str (random-uuid))
+        dir (io/file (:workdir defaults) id)
+        started (promise)
+        resume (promise)
+        calls (atom 0)]
+    (.mkdirs (io/file dir "reports"))
+    (with-open [db (config/open-db defaults)]
+      (let [queue (jobs/start db defaults "secret")]
+        (with-open [_worker (:worker queue)]
+          (#'jobs/save! queue {:id id :status "ready" :preview "v1" :suggestions [{}]
+                              :managed true :finished (System/currentTimeMillis) :source-expired true
+                              :settings {:retention {:report-days 1}}
+                              :checks [(reports/store! dir {:name "tests" :status "passed" :output "ok"})]})
+          (with-redefs [reviewer/fetch-pr (fn [_ _] {})
+                        reviewer/analyze (fn [& _] {})
+                        reviewer/publish! (fn [& _]
+                                            (swap! calls inc)
+                                            (deliver started true)
+                                            (deref resume 5000 nil)
+                                            1)]
+            (let [publish #(jobs/approve! queue id "v1" [0])
+                  result (future (publish))]
+              (try
+                (is (true? (deref started 2000 false)))
+                (is (= "publishing" (:status (jobs/lookup queue id))))
+                (is (= "ok" (deref (future (jobs/expire! queue Long/MAX_VALUE)
+                                           (jobs/report queue id "tests")) 2000 :blocked)))
+                (finally (deliver resume true)))
+              (is (= "published" (:status @result)))
+              (is (thrown? clojure.lang.ExceptionInfo (publish)))
+              (is (= 1 @calls))
+              (jobs/expire! queue Long/MAX_VALUE)
+              (is (nil? (jobs/report queue id "tests"))))))))))
+
+(deftest check-progress-writes
+  (let [kinds [:tests :lint :sast :dast]
+        job {:id "progress" :settings {:analysis (zipmap kinds (repeat {:enabled true}))}}
+        writes (atom [])]
+    (.mkdir (io/file *root* "work"))
+    (with-redefs [jobs/fetch-source! (fn [& _])
+                  runner/check! (fn [_ label _] {:name label :status "unavailable"})]
+      (#'jobs/checks! {:workdir (io/file *root* "work")} nil job
+                      (fn [& kvs] (swap! writes conj (apply hash-map kvs))))
+      (is (= 7 (count @writes)))
+      (is (= [0 1 2 3 4] (map count (keep :checks @writes))))
+      (is (= (mapv name kinds) (mapv :name (last (keep :checks @writes))))))))
+
 (deftest cleanup-after-fetch-error
   (let [job {:id "failed-fetch"}]
     (with-redefs [jobs/fetch-source! (fn [dir _ _]
