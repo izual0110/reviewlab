@@ -61,6 +61,28 @@
     (doseq [token [nil "" " \t"]]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"GITHUB_TOKEN" (reviewer/fetch-pr url token))))))
 
+(deftest repository-review
+  (is (= {:repository true :repo "org/app"} (reviewer/parse-target "https://github.com/org/app/")))
+  (is (= (reviewer/parse-pr url) (reviewer/parse-target url)))
+  (doseq [bad ["https://github.com/org/.." "https://github.com/org/app?ref=main"
+               "https://user@github.com/org/app" "https://github.com/org/app/tree/main"]]
+    (is (thrown? clojure.lang.ExceptionInfo (reviewer/parse-target bad))))
+  (let [job {:repo "org/app" :head (apply str (repeat 40 "a")) :branch "main"
+             :checks [{:name "lint" :findings [{:path "a.clj" :line 2 :column 12 :rule "unused-binding"}]}]}
+        analysis (reviewer/analyze-repo job [["a.clj" 1 ";;Fix"] ["a.clj" 2 "(defn new [arg] 2)"]
+                                             ["b.cljc" 1 ";;More"]] 2)
+        ready (merge job analysis {:approved [0]})]
+    (is (= [";; Fix" "(defn new [_arg] 2)"] (mapv :after (:suggestions analysis))))
+    (is (= 1 (:skipped analysis)))
+    (is (empty? (:suggestions (reviewer/analyze-repo job [] 50))))
+    (with-redefs [reviewer/send-request (fn [_] (is false "Unexpected write"))]
+      (doseq [invalid [(assoc ready :approved []) (assoc ready :preview "stale")]]
+        (is (thrown? clojure.lang.ExceptionInfo (reviewer/create-pr! "token" invalid))))
+      (doseq [change [{:branch "other"} {:head "moved"}]]
+        (with-redefs [reviewer/fetch-repo (fn [& _] (merge job change))]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"branch changed"
+                                (reviewer/create-pr! "token" ready))))))))
+
 (deftest read-all-files
   (let [root "https://api.github.com/repos/example/my.repo-1/pulls/42"
         first-page (mapv #(hash-map :filename (str % ".txt")) (range 100))

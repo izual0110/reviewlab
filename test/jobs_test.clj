@@ -39,6 +39,7 @@
                                   (git! target nil args)))]
         (git! source nil ["bundle" "create" bundle "HEAD"])
         (jobs/fetch-source! dir "secret" job)
+        (is (= [["app.clj" 1 ";;TODO"]] (#'jobs/repository-lines dir head)))
         (is (not (.exists (io/file dir "app.clj"))))
         (is (= "true" (git! dir nil ["rev-parse" "--is-bare-repository"])))
         (is (= head (git! dir nil ["rev-parse" "FETCH_HEAD"])))
@@ -200,7 +201,7 @@
                                             (deliver started true)
                                             (deref resume 5000 nil)
                                             1)]
-            (let [publish #(jobs/approve! queue id "v1" [0])
+            (let [publish #(jobs/approve! queue {:id id :preview "v1" :approved [0]})
                   result (future (publish))]
               (try
                 (is (true? (deref started 2000 false)))

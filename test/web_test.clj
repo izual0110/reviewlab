@@ -47,6 +47,65 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"specific web listener"
                           (web/start {:web {:host host}} nil 0)))))
 
+(deftest repository-to-pull-request
+  (let [root (.toFile (Files/createTempDirectory "reviewlab-repo" (make-array FileAttribute 0)))
+        defaults (assoc (config/load-config) :workdir (str root "/work") :storage {:path (str root "/db")})
+        {:keys [url] :as app} (web/start defaults "secret" 0)
+        head (apply str (repeat 40 "a"))
+        tree (apply str (repeat 40 "b"))
+        bytes (.getBytes ";;First\r\n;;Next\r\n" "UTF-8")
+        writes (atom [])]
+    (try
+      (with-open [client (HttpClient/newHttpClient)]
+        (with-redefs [jobs/fetch-source! (fn [dir _ job]
+                                           (is (= [true "main" head] ((juxt :repository :branch :head) job)))
+                                           (.mkdir dir))
+                      jobs/repository-lines (fn [_ _] [["app.clj" 1 ";;First"] ["app.clj" 2 ";;Next"]])
+                      runner/check! (fn [_ label _] {:name label :status "unavailable"})
+                      reviewer/send-request
+                      (fn [req]
+                        (let [path (.getPath (.uri req))
+                              post? (= "POST" (.method req))
+                              body (when post? (request-json req))]
+                          (when post? (swap! writes conj [path body]))
+                          [(if post? 201 200)
+                           (json/write-str
+                            (condp = path
+                              "/repos/org/app" {:default_branch "main"}
+                              "/repos/org/app/commits/main" {:sha head :commit {:tree {:sha tree}}}
+                              (str "/repos/org/app/git/trees/" tree)
+                              {:tree [{:path "app.clj" :mode "100755" :size (alength bytes) :sha "blob"}]}
+                              "/repos/org/app/git/blobs/blob"
+                              {:encoding "base64" :sha "blob" :content (.encodeToString (java.util.Base64/getEncoder) bytes)}
+                              "/repos/org/app/git/trees" {:sha "new-tree"}
+                              "/repos/org/app/git/commits" {:sha "new-commit"}
+                              "/repos/org/app/git/refs" {:ref (:ref body) :object {:sha "new-commit"}}
+                              "/repos/org/app/pulls" {:number 42}))]))]
+          (let [post #(request client url %1 url %2)
+                [status {:keys [id]}] (post "/api/queue" {:url "https://github.com/org/app"})
+                job (await-job post id)
+                approval {:id id :preview (:preview job) :approved [1] :action "create-pr"}]
+            (is (= 202 status))
+            (is (= "ready" (:status job)))
+            (is (= 2 (count (:suggestions job))))
+            (is (not (.exists (io/file (:workdir defaults) id "source"))))
+            (is (= 400 (first (post "/api/approve" (assoc approval :approved [])))))
+            (is (= 400 (first (post "/api/approve" (dissoc approval :action)))))
+            (is (empty? @writes))
+            (is (= {:status "published" :published 1 :pull-url "https://github.com/org/app/pull/42"}
+                   (select-keys (second (post "/api/approve" approval)) [:status :published :pull-url])))
+            (is (= 400 (first (post "/api/approve" approval))))
+            (is (= 4 (count @writes)))
+            (let [[tree-body commit ref pr] (map second @writes)]
+              (is (= {:base_tree tree :tree [{:path "app.clj" :type "blob" :mode "100755"
+                                              :content ";;First\r\n;; Next\r\n"}]} tree-body))
+              (is (= [[head] "new-tree"] ((juxt :parents :tree) commit)))
+              (is (= {:ref (str "refs/heads/reviewlab/" id) :sha "new-commit"} ref))
+              (is (= ["main" (str "reviewlab/" id)] ((juxt :base :head) pr)))))))
+      (finally
+        (web/stop app)
+        (doseq [file (reverse (file-seq root))] (io/delete-file file))))))
+
 (deftest docker-ui
   (let [root (.toFile (Files/createTempDirectory "reviewlab-web" (make-array FileAttribute 0)))
         defaults (assoc (config/web-config (config/load-config) {}) :workdir (str root "/work") :storage {:path (str root "/db")})
@@ -144,6 +203,7 @@
                                        :after "(defn foo [_arg] 2)"}]}
                        (select-keys result [:head :base :files :skipped :duplicate :suggestions])))
                 (is (every? #(= "GET" (first %)) @calls))
+                (is (= 400 (first (post "/api/approve" (assoc approval :action "create-pr")))))
                 (is (= 400 (first (post "/api/approve" (assoc approval :preview "stale")))))
                 (is (= 400 (first (post "/api/approve" (dissoc approval :approved)))))
                 (doseq [invalid [[] [1 1] [1 0] [-1] [2] [0.5] ["1"] true]]

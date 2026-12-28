@@ -8,6 +8,7 @@
             [reports :as reports]
             [runner :as runner])
   (:import [java.nio.charset StandardCharsets]
+           [java.nio ByteBuffer]
            [java.util Base64]
            [java.util.concurrent Executors ExecutorService TimeUnit]
            [org.rocksdb RocksDB WriteBatch WriteOptions]))
@@ -100,7 +101,7 @@
   (cond
     (re-find #"(?i)authentication failed|could not read username|repository not found|error: 40[134]" text)
     "Check repository access and GitHub token Contents: read permission."
-    (re-find #"(?i)couldn't find remote ref" text) "PR ref not found."
+    (re-find #"(?i)couldn't find remote ref" text) "Git ref not found."
     (re-find #"(?i)could not resolve host|failed to connect|connection timed out" text) "Cannot reach GitHub."
     (re-find #"(?i)certificate|SSL connect error" text) "TLS connection failed."
     (re-find #"(?i)no space left on device" text) "Disk full."
@@ -124,6 +125,13 @@
 
           p (try (.start builder)
                  (catch java.io.IOException _ (fetch-error (str step ": cannot start Git. Check PATH and workdir."))))
+          grep? (= "grep" (first args))
+          output (when grep?
+                   (future
+                     (with-open [in (.getInputStream p)]
+                       (let [data (.readNBytes in 8388609)]
+                         (.transferTo in (java.io.OutputStream/nullOutputStream))
+                         data))))
           error (future
                   (with-open [in (.getErrorStream p)]
                     (let [prefix (.readNBytes in 8192)]
@@ -133,25 +141,38 @@
         (.close (.getOutputStream p))
         (when-not (.waitFor p 120 TimeUnit/SECONDS)
           (fetch-error (str step ": timed out after 120 s.")))
-        (when-not (zero? (.exitValue p))
+        (when-not (or (zero? (.exitValue p)) (and grep? (= 1 (.exitValue p))))
           (fetch-error (str step " (exit " (.exitValue p) "): " (git-reason (deref error 1000 "")))))
-        (str/trim (slurp (.getInputStream p)))
+        (if grep?
+          (let [^bytes data @output]
+            (when (> (alength data) 8388608) (fetch-error "Repository matches exceed 8 MiB."))
+            (str (.decode (.newDecoder StandardCharsets/UTF_8) (ByteBuffer/wrap data))))
+          (str/trim (slurp (.getInputStream p))))
         (finally
           (when (.isAlive p)
             (with-open [children (.descendants p)]
               (doseq [child (iterator-seq (.iterator children))] (.destroyForcibly child)))
             (.destroyForcibly p)))))))
 
-(defn fetch-source! [dir token {:keys [repo number head]}]
+(defn fetch-source! [dir token {:keys [repo number head repository branch]}]
   (when-not (and (string? head) (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" head))
     (fetch-error "Invalid PR head: expected a full SHA-1 or SHA-256 commit ID."))
   (when-not (.mkdir dir)
     (fetch-error "Cannot create source directory in workdir."))
   (git! dir nil ["init" "--bare" "--quiet" "--template=" (if (= 64 (count head)) "--object-format=sha256" "--object-format=sha1")])
   (git! dir token ["-c" "http.followRedirects=false" "fetch" "--quiet" "--no-tags" "--depth=1"
-                   (str "https://github.com/" repo ".git") (str "refs/pull/" number "/head")])
+                   (str "https://github.com/" repo ".git")
+                   (if repository (str "refs/heads/" branch) (str "refs/pull/" number "/head"))])
   (when-not (= head (git! dir nil ["rev-parse" "FETCH_HEAD"]))
-    (throw (ex-info "Changed revision." {::reviewer/reason "PR head changed. Queue a new review."}))))
+    (throw (ex-info "Changed revision." {::reviewer/reason "Revision changed. Queue a new review."}))))
+
+(defn- repository-lines [source head]
+  ;; NUL separates the path and line number, including for paths containing newlines.
+  (let [text (git! source nil ["grep" "-I" "-n" "-z" "--no-textconv" "-E"
+                               "^[[:blank:]]*(;;[A-Za-z]|\\(defn-?[[:blank:]])"
+                               head "--" "*.clj" "*.cljs" "*.cljc"])]
+    (for [[_ path line code] (re-seq #"\G[^:]+:([^\x00]+)\x00([0-9]+)\x00([^\n]*)\n" text)]
+      [path (parse-long line) (str/replace-first code #"\r$" "")])))
 
 (defn- checks! [defaults token job record!]
   (let [dir (io/file (:workdir defaults) (:id job))
@@ -175,6 +196,7 @@
                       (:id job) label (:status result) (or (:duration result) "-"))
             (recur (conj checks result) more))
           (record! :checks checks)))
+      (when (:repository job) (repository-lines source (:head job)))
       (finally
         (reports/remove-tree! source)
         (record! :source-expired true)))))
@@ -183,19 +205,21 @@
   (let [progress (atom job)
         record! (fn [& kvs] (reset! progress (save! queue (apply assoc @progress kvs))))]
     (try
-      (record! :status "running" :stage "Loading pull request")
-      (let [pr (reviewer/fetch-pr (:url job) token)
+      (record! :status "running" :stage (if (:repository job) "Loading repository" "Loading pull request"))
+      (let [pr (if (:repository job) (reviewer/fetch-repo (:repo job) token) (reviewer/fetch-pr (:url job) token))
             settings (select-keys (config/for-repo db defaults (:repo pr))
                                   [:analysis :execution :retention :review])
-            run-checks? (some :enabled (vals (:analysis settings)))]
-        (record! :head (:head pr) :base (:base pr) :settings settings :checks []
-                 :stage (if run-checks? "Fetching PR" "Preparing suggestions")
-                 :files (mapv #(select-keys % [:filename :status :additions :deletions]) (:files pr)))
-        (when run-checks?
-          (checks! defaults token @progress record!)
-          (record! :stage "Preparing suggestions"))
-        (let [analysis (reviewer/analyze token (assoc pr :checks (:checks @progress))
-                                         (get-in settings [:review :max-suggestions]))]
+            fetch? (or (:repository job) (some :enabled (vals (:analysis settings))))
+            limit (get-in settings [:review :max-suggestions])]
+        (record! :head (:head pr) :base (:base pr) :branch (:branch pr) :settings settings :checks []
+                 :stage (cond (:repository job) "Fetching repository" fetch? "Fetching PR" :else "Preparing suggestions")
+                 :files (when-not (:repository job)
+                          (mapv #(select-keys % [:filename :status :additions :deletions]) (:files pr))))
+        (let [lines (when fetch? (checks! defaults token @progress record!))
+              _ (when fetch? (record! :stage "Preparing suggestions"))
+              analysis (if (:repository job)
+                         (reviewer/analyze-repo @progress lines limit)
+                         (reviewer/analyze token (assoc pr :checks (:checks @progress)) limit))]
           (save! queue (merge @progress analysis {:status "ready" :stage nil :finished (System/currentTimeMillis)}))))
       (catch Exception e
         (log/errorf "job=%s stage=%s analysis failed: %s" (:id job) (:stage @progress) (.getName (class e)))
@@ -207,11 +231,11 @@
   job)
 
 (defn enqueue! [{:keys [token worker] :as queue} url]
-  (let [target (reviewer/parse-pr url)]
+  (let [target (reviewer/parse-target url)]
     (when (str/blank? token)
       (throw (ex-info "Missing token." {::reviewer/reason "GITHUB_TOKEN is required."})))
     (locking worker
-      (submit! queue (save! queue (assoc (select-keys target [:repo :number]) :url url
+      (submit! queue (save! queue (assoc (select-keys target [:repo :number :repository]) :url url
                                         :id (str (random-uuid)) :status "queued" :created (System/currentTimeMillis)))))))
 
 (defn start [^RocksDB db defaults token]
@@ -250,11 +274,13 @@
       (.scheduleWithFixedDelay worker ^Runnable #(expire! queue (System/currentTimeMillis)) 0 1 TimeUnit/HOURS)
       queue)))
 
-(defn- begin-publication! [{:keys [db] :as queue} id preview approved]
+(defn- begin-publication! [{:keys [db] :as queue} {:keys [id preview approved action] :or {action "comment"}}]
   (locking db
     (let [job (assoc (lookup queue id) :approved approved)]
       (when-not (and (= "ready" (:status job)) (string? preview) (= preview (:preview job)))
         (throw (ex-info "Invalid approval." {::reviewer/reason "This review is not ready or the preview changed."})))
+      (when-not (= action (if (:repository job) "create-pr" "comment"))
+        (throw (ex-info "Invalid action." {::reviewer/reason "Confirm the correct publication action."})))
       (when-not (and (vector? approved) (seq approved)
                      (every? #(and (nat-int? %) (< % (count (:suggestions job)))) approved)
                      (apply < approved))
@@ -262,14 +288,17 @@
       (log/infof "job=%s repo=%s publishing %d suggestions" id (:repo job) (count approved))
       (save! queue (assoc job :status "publishing")))))
 
-(defn approve! [{:keys [db token publication-lock] :as queue} id preview approved]
+(defn approve! [{:keys [db token publication-lock] :as queue} {:keys [preview approved] :as approval}]
   (locking publication-lock
-    (let [job (begin-publication! queue id preview approved)
+    (let [job (begin-publication! queue approval)
           result (try
-                   (let [pr (reviewer/fetch-pr (:url job) token)
-                         analysis (reviewer/analyze token (assoc pr :checks (:checks job))
-                                                    (get-in job [:settings :review :max-suggestions] 5))]
-                     (assoc job :status "published" :published (reviewer/publish! token pr analysis preview approved)))
+                   (if (:repository job)
+                     (assoc job :status "published" :published (count approved)
+                            :pull-url (reviewer/create-pr! token job))
+                     (let [pr (reviewer/fetch-pr (:url job) token)
+                           analysis (reviewer/analyze token (assoc pr :checks (:checks job))
+                                                      (get-in job [:settings :review :max-suggestions] 5))]
+                       (assoc job :status "published" :published (reviewer/publish! token pr analysis preview approved))))
                    (catch Exception e
                      (if (::reviewer/unknown (ex-data e))
                        (assoc job :status "unknown")

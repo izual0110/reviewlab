@@ -38,7 +38,7 @@
     (response 200 {:repos (into (sorted-set-by String/CASE_INSENSITIVE_ORDER) names)
                    :github (some? github)})))
 
-(defn- api [{:keys [db defaults] :as queue} path {:keys [id url preview approved] :as body}]
+(defn- api [{:keys [db defaults] :as queue} path {:keys [id url] :as body}]
   (try
     (case path
       "/api/repos" (repositories queue)
@@ -53,7 +53,7 @@
       "/api/report" (if-let [output (jobs/report queue id (:name body))]
                       (response 200 {:output output})
                       (response 404 {:error "Report not found or expired."}))
-      "/api/approve" (response 200 (jobs/approve! queue id preview approved)))
+      "/api/approve" (response 200 (jobs/approve! queue body)))
     (catch clojure.lang.ExceptionInfo e
       (if-let [reason (::reviewer/reason (ex-data e))]
         (response 400 {:error reason})

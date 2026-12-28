@@ -1,6 +1,6 @@
-# Reviewlab · GitHub pull request review
+# Reviewlab · GitHub repository and pull request review
 
-Reviewlab queues an open GitHub PR, checks a specific revision, previews fixes and publishes one GitHub `COMMENT` review **only after manual confirmation**. It never applies fixes, commits, approves the PR or merges it.
+Reviewlab queues an open GitHub PR, checks a specific revision, previews fixes and publishes one GitHub `COMMENT` review **only after manual confirmation**. For a repository URL it can instead commit approved fixes to a new branch and open a PR. It never approves or merges a PR.
 
 This specification defines the target deployment and review workflow. The **web UI** owns the review workflow. See [README](../README.md) for setup and build instructions.
 
@@ -21,8 +21,14 @@ This specification defines the target deployment and review workflow. The **web 
 - Compose runs one persistent service, `web`, with Docker CLI and the host `/var/run/docker.sock`. **Socket access is equivalent to root on the VM**, even for a nonroot process. A compromised web service can control the daemon, read the token and review data, and bypass container restrictions. Checks share the VM kernel. Resource limits do not eliminate escape or denial-of-service risks.
 - Publish only `127.0.0.1:8090` by default. Access the UI through an [SSH tunnel](../README.md#deployment-on-a-dedicated-vm) at `http://127.0.0.1:8090`. SSH is not a check transport. Reject wildcard listeners. Validate `Host` and API `Origin`; neither authenticates users. Restrict access to trusted operators.
 - Development: `clojure -M:web` defaults to `http://127.0.0.1:8080`. Docker checks require Docker CLI, a local daemon and the prebuilt check image. The Dev Container has no Docker endpoint. It supports UI development and diff-only reviews, not Docker checks.
-- Input: one `https://github.com/{owner}/{repo}/pull/{number}` URL, optionally ending in `/`. The number matches `[1-9][0-9]*`. Reject credentials, ports, queries, fragments and invalid paths before requesting data.
+- Input: one `https://github.com/{owner}/{repo}` or `https://github.com/{owner}/{repo}/pull/{number}` URL, optionally ending in `/`. The number matches `[1-9][0-9]*`. Reject credentials, ports, queries, fragments and invalid paths before requesting data.
 - GitHub: require a nonblank, repository-scoped `GITHUB_TOKEN`. PR reads need **Pull requests: read**, fetch needs **Contents: read**, publication needs **Pull requests: write**. Use Bearer authentication for `api.github.com` and a process-only HTTPS authorization header for Git fetch from `github.com`. Reject redirects. Never put credentials in the remote URL, logs, job records or browser responses.
+
+### Repository mode
+
+A repository URL checks the default branch. Resolve the branch and head through GitHub, fetch `refs/heads/{branch}` and verify the SHA before running checks. Even without Docker checks, scan the immutable commit for supported Clojure lines using `git grep` (8 MiB output limit). Apply the same spacing and lint rules across the repository. Never turn free-form findings into edits. Bind the preview to the repository, branch, SHA and ordered fixes.
+
+Only an explicit **Create PR** confirmation with selected fixes authorizes writes. This needs **Contents: write** and **Pull requests: write**. Recheck branch and head, obtain the full tree and original blobs, and verify every selected line. Only regular UTF-8 files up to 1 MiB each and 8 MiB total are eligible for publication. Reject truncated trees. Preserve file modes and line endings. Create a tree, a child commit, recheck the base, then create a new `reviewlab/<job-id>` ref and one PR (HTTP 201). Never update an existing ref. These requests are not atomic: a branch can remain after an error. Do not retry automatically. Store the created PR link as `pull-url`. The PR-specific diff and COMMENT rules below do not apply to repository jobs.
 
 ### Web API
 
@@ -33,7 +39,7 @@ All routes below use same-origin `POST` with `Content-Type: application/json`. T
 | `/api/queue` | `{url}` creates a job (202); `{}` lists all summaries. `{start, known}` requests a page of up to 50 summaries, newest first. |
 | `/api/job` | `{id}` returns the stored job, including settings, revisions, files, checks and suggestions when available. |
 | `/api/report` | `{id, name}` returns the stored check output. Unknown or expired reports return 404. |
-| `/api/approve` | `{id, preview, approved}` requests publication of a nonempty, strictly increasing array of zero-based suggestion indices. Missing or invalid selections are rejected. Inspect the returned job status to determine the outcome. |
+| `/api/approve` | `{id, preview, approved, action}` requests publication of a nonempty, strictly increasing array of zero-based suggestion indices. `action` defaults to `comment` for PRs; repository jobs require explicit `create-pr`. Missing or invalid selections are rejected. Inspect the returned job status to determine the outcome. |
 | `/api/repos` | `{}` lists repository names from GitHub, history and saved settings. `github: false` indicates local results only. |
 | `/api/settings` | `{repo}` loads effective settings; `{repo, settings}` replaces overrides. An empty settings object restores defaults. |
 
@@ -49,7 +55,7 @@ One background executor handles queued analyses in order. Publication is a separ
 | `running` | Load the PR, verify the revision if checks are enabled, run checks and prepare suggestions. Interrupted analysis becomes `failed`. |
 | `ready` | Analysis finished. This does not mean every check passed. Only a nonempty preview can be published. |
 | `publishing` | Persisted before revalidation and submission. An interrupted publication becomes `unknown`. |
-| `published` | GitHub returned HTTP 200. Store the number of comments published. |
+| `published` | GitHub confirmed a COMMENT review (200) or a new PR (201). Store the number of published comments or fixes. |
 | `failed` | Show the failed stage and a sanitized reason. Queue a new review after correcting the problem. |
 | `unknown` | Publication may have succeeded. Inspect GitHub before another attempt. Never retry automatically. |
 
@@ -140,6 +146,6 @@ Run `clojure -M:test` for regression coverage. Stubbed GitHub writes and contain
 
 ### Not implemented or committed to the MVP
 
-Additional language profiles, full security scanning, AI review, webhooks, multi-user authentication and automatic removal of database history are not part of the current workflow. Do not treat these as available capabilities.
+Additional language profiles, full security scanning, [AI review (draft)](AI_REVIEW.md), webhooks, multi-user authentication and automatic removal of database history are not part of the current workflow. Do not treat these as available capabilities.
 
 [Pull request files](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files) · [Review comments](https://docs.github.com/en/rest/pulls/comments#list-review-comments-on-a-pull-request) · [Create a review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)
