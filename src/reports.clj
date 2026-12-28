@@ -17,7 +17,7 @@
 
 (defn- parse-findings [kind text]
   (try
-    (let [data (json/read-str text :key-fn keyword :extra-data-fn json/on-extra-throw)
+    (let [data (json/read-str (str/trim-newline text) :key-fn keyword :extra-data-fn json/on-extra-throw)
           rows (get data (if (= kind "lint") :findings :results))]
       (when (vector? rows) (into [] (keep #(finding kind %)) rows)))
     (catch Exception _ nil)

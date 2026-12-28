@@ -99,12 +99,13 @@
             (is (= 403 (first (request client url "/api/approve" "https://example.com" {}))))
             (with-redefs [jobs/fetch-source! (fn [dir _ _] (.mkdir dir))
                           runner/check! (fn [_ label _]
-                                                                    {:name label :status "passed"
-                                                                     :output (if (= label "lint")
-                                                                               (json/write-str {:findings [{:type "unused-binding" :row 2 :col 12
-                                                                                                            :filename "./app.clj" :level "warning"
-                                                                                                            :message "Unused binding arg"}]})
-                                                                               "ok")})
+                                          {:name label :status "passed"
+                                           :output (if (= label "lint")
+                                                     (str (json/write-str
+                                                           {:findings [{:type "unused-binding" :row 2 :col 12
+                                                                        :filename "./app.clj" :level "warning"
+                                                                        :message "Unused binding arg"}]}) "\n")
+                                                     "ok")})
                           reviewer/send-request
                           (fn [req]
                             (let [path (.getPath (.uri req))]

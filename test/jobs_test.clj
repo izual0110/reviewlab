@@ -133,6 +133,13 @@
       (is (thrown? java.io.IOException (#'jobs/checks! {:workdir *root*} nil job (fn [& _]))))
       (is (not (.exists (io/file *root* "failed-fetch/source")))))))
 
+(deftest scanner-report-line-endings
+  (doseq [[kind key] [["lint" :findings] ["sast" :results]]]
+    (let [report (json/write-str {key []})]
+      (doseq [ending ["" "\n" "\r\n"]]
+        (is (= [] (#'reports/parse-findings kind (str report ending)))))
+      (is (nil? (#'reports/parse-findings kind (str report "\n" report)))))))
+
 (deftest truncated-scanner-output
   (.mkdir (io/file *root* "reports"))
   (let [check (reports/store! *root* {:name "lint" :status "passed" :truncated true
