@@ -43,16 +43,17 @@ WORKDIR /workspaces
 CMD ["sleep", "infinity"]
 
 FROM tools AS checks
-COPY checks/scan.sh /opt/scan.sh
-RUN command -v find && command -v ln && mkdir -p /opt/kondo
-COPY checks/debug.yaml /opt/rules/debug.yaml
+COPY --chmod=0644 checks/scan.sh /opt/scan.sh
+# Create traversable directories before COPY applies the file-only mode 0644.
+RUN command -v find && command -v ln && install -d -m 0755 /opt/kondo /opt/rules /opt/project/resources
+COPY --chmod=0644 checks/debug.yaml /opt/rules/debug.yaml
 ENV SEMGREP_SEND_METRICS=off SEMGREP_ENABLE_VERSION_CHECK=0
 ENV CLJ_CONFIG=/opt/clojure-config CLJ_CACHE=/opt/classpath \
     CLJ_JVM_OPTS=-Duser.home=/opt/clojure-home
 WORKDIR /opt/project
-COPY deps.edn ./deps.edn
-COPY resources/config.edn resources/logback.xml ./resources/
-COPY checks/smoke.sh /opt/smoke.sh
+COPY --chmod=0644 deps.edn ./deps.edn
+COPY --chmod=0644 resources/config.edn resources/logback.xml ./resources/
+COPY --chmod=0644 checks/smoke.sh /opt/smoke.sh
 RUN command -v git && command -v curl && command -v grep && \
     mkdir -p "$CLJ_CONFIG" "$CLJ_CACHE" /opt/clojure-home && \
     chown -R 65534:65534 "$CLJ_CONFIG" "$CLJ_CACHE" /opt/clojure-home && \
@@ -62,13 +63,39 @@ RUN command -v git && command -v curl && command -v grep && \
 # Resolve in the same non-writable project directory and as the same UID as at runtime.
 USER 65534:65534
 ENV HOME=/tmp
+RUN test -r /opt/rules/debug.yaml && test -r resources/config.edn && test -r resources/logback.xml
 RUN clojure -P -M:test && clojure -P -M:web
 RUN --network=none clojure -Spath -M:test && clojure -Spath -M:web
 
-RUN --network=none mkdir /tmp/sample && cd /tmp/sample && echo '(ns sample)' > sample.clj && \
-    sh /opt/scan.sh lint > /tmp/report && grep -q '"findings"' /tmp/report && \
-    rm -r /tmp/input && echo '(println "DEBUG" value)' > sample.clj && \
-    (sh /opt/scan.sh sast > /tmp/report; test "$?" = 1) && grep -q '"reviewlab.debug-print"' /tmp/report
+RUN --network=none <<'EOF'
+set -eu
+mkdir /tmp/sample
+cd /tmp/sample
+echo '(ns sample)' > sample.clj
+status=0
+sh /opt/scan.sh lint > /tmp/report || status=$?
+if [ "$status" -ne 0 ] || ! grep -q '"findings"' /tmp/report; then
+    echo "clj-kondo self-test failed: exit=$status, expected 0 and findings" >&2
+    cat /tmp/report >&2
+    exit 1
+fi
+rm -r /tmp/input /tmp/report /tmp/sample
+EOF
+
+RUN --network=none <<'EOF'
+set -eu
+mkdir /tmp/sample
+cd /tmp/sample
+echo '(println "DEBUG" 42)' > sample.clj
+status=0
+sh /opt/scan.sh sast > /tmp/report || status=$?
+if [ "$status" -ne 1 ] || ! grep -q '"reviewlab.debug-print"' /tmp/report; then
+    echo "Semgrep self-test failed: exit=$status, expected 1 and reviewlab.debug-print" >&2
+    cat /tmp/report >&2
+    exit 1
+fi
+rm -r /tmp/input /tmp/report /tmp/sample
+EOF
 
 FROM clojure AS build
 WORKDIR /build

@@ -287,7 +287,9 @@ function renderJob(job) {
     JSON.stringify(current.checks) !== JSON.stringify(job.checks);
   current = job;
   byId('pr-status').textContent = '';
-  byId('job-title').textContent = titleOf(job);
+  const title = byId('job-title');
+  title.textContent = titleOf(job);
+  title.href = job.url;
   byId('state').textContent = job.status;
   byId('state').dataset.state = job.status;
   byId('job-url').textContent = job.url;

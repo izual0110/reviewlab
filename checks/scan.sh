@@ -13,10 +13,10 @@ cd /tmp/input
 case "$1" in
     lint)
         exec clj-kondo --lint . --cache false --config-dir /opt/kondo \
-            --config '{:output {:format :json}}' 2>/dev/null ;;
+            --config '{:output {:format :json}}' ;;
     sast)
         exec semgrep scan --quiet --json --error --metrics=off --disable-version-check \
             --no-git-ignore --disable-nosem --no-rewrite-rule-ids \
-            --config /opt/rules/debug.yaml . 2>/dev/null ;;
+            --config /opt/rules/debug.yaml . ;;
     *) exit 2 ;;
 esac
