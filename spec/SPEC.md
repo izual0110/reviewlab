@@ -1,45 +1,97 @@
-# GitHub PR reviewer · Clojure proof of concept
+# Reviewlab · GitHub pull request review
 
-## Goal
+Reviewlab queues an open GitHub PR, checks a specific revision, previews fixes and publishes one GitHub `COMMENT` review **only after manual confirmation**. It never applies fixes, commits, approves the PR or merges it.
 
-Run one CLI command against an open GitHub pull request. Find a small, actionable improvement and publish a native inline suggestion that a maintainer can apply. The CLI never commits, approves, or merges changes.
+This specification defines the target deployment and review workflow. The **web UI** owns the review workflow. See [README](../README.md) for setup and build instructions.
 
-## Interface
+## Status at a glance
 
-```sh
-# Supply GITHUB_TOKEN through the calling environment.
-clojure -M -m reviewer https://github.com/owner/repo/pull/42
-```
+| Area | Required behavior | Missing or not yet verified |
+| --- | --- | --- |
+| Web UI | Queue, history, live progress, changed files, check logs, findings, before/after suggestions, settings | Browser workflow still needs an end-to-end check. |
+| GitHub | Pagination, duplicate filtering, revision checks, one inline review | Publication tested with stubbed responses, not confirmed on a disposable GitHub PR. |
+| Git | Bare fetch, verify the head, stream an archive per check | Verify both Git object formats. No submodules or Git LFS objects. |
+| Storage | RocksDB queue, settings and results; expiring reports on disk | No expiration of RocksDB history. No automatic cleanup of legacy layouts. |
+| Checks | Web starts disposable Docker containers directly | Verify real resource limits, stream separation and cleanup on the VM. |
+| Security checks | One example Semgrep rule and a passive HTTP smoke check | Not comprehensive SAST or DAST. No application-specific service stack or mock dependencies. |
 
-Accept exactly one URL of the form `https://github.com/{owner}/{repo}/pull/{number}` with an optional trailing slash. Require nonempty owner and repo segments and a number matching `[1-9][0-9]*`. Reject credentials, ports, queries and fragments. Require a nonblank `GITHUB_TOKEN`. Reject invalid input before any request.
+## Interfaces and trust boundary
 
-Use a repository-scoped token with Pull requests read and write access. Send it only to `https://api.github.com` as a Bearer token, including during pagination. Reject redirects. Never print or persist the token, request headers, raw responses or exception details. Set finite connection and request timeouts.
+- Deploy from a trusted checkout with `docker compose build` and `docker compose up -d` on a dedicated, single-purpose Linux VM. Use the local rootful Docker Engine and Compose. Deny access to infrastructure, metadata endpoints and unrelated workloads outside the VM. Permit only necessary build and GitHub traffic. Do not store unrelated secrets on the VM.
+- Compose runs one persistent service, `web`, with Docker CLI and the host `/var/run/docker.sock`. **Socket access is equivalent to root on the VM**, even for a nonroot process. A compromised web service can control the daemon, read the token and review data, and bypass container restrictions. Checks share the VM kernel. Resource limits do not eliminate escape or denial-of-service risks.
+- Publish only `127.0.0.1:8090` by default. Access the UI through an [SSH tunnel](../README.md#deployment-on-a-dedicated-vm) at `http://127.0.0.1:8090`. SSH is not a check transport. Reject wildcard listeners. Validate `Host` and API `Origin`; neither authenticates users. Restrict access to trusted operators.
+- Development: `clojure -M:web` defaults to `http://127.0.0.1:8080`. Docker checks require Docker CLI, a local daemon and the prebuilt check image. The Dev Container has no Docker endpoint. It supports UI development and diff-only reviews, not Docker checks.
+- Input: one `https://github.com/{owner}/{repo}/pull/{number}` URL, optionally ending in `/`. The number matches `[1-9][0-9]*`. Reject credentials, ports, queries, fragments and invalid paths before requesting data.
+- GitHub: require a nonblank, repository-scoped `GITHUB_TOKEN`. PR reads need **Pull requests: read**, fetch needs **Contents: read**, publication needs **Pull requests: write**. Use Bearer authentication for `api.github.com` and a process-only HTTPS authorization header for Git fetch from `github.com`. Reject redirects. Never put credentials in the remote URL, logs, job records or browser responses.
 
-## First analysis rule
+### Web API
 
-Start with one deterministic check so the entire flow works with GitHub credentials alone. Review added lines in .clj, .cljs and .cljc files. Normalize missing spaces after a double-semicolon comment marker. Match only lines that begin with zero or more spaces or tabs, exactly two semicolons and an ASCII letter. Insert one space after the marker. Preserve everything else. Skip lines containing triple backticks.
+All routes below use same-origin `POST` with `Content-Type: application/json`. The request body must be a JSON object of at most 8192 bytes.
 
-## One run
+| Route | Request and result |
+| --- | --- |
+| `/api/queue` | `{url}` creates a job (202); `{}` lists summaries, newest first. |
+| `/api/job` | `{id}` returns the stored job, including settings, revisions, files, checks and suggestions when available. |
+| `/api/report` | `{id, name}` returns the stored check output. Unknown or expired reports return 404. |
+| `/api/approve` | `{id, preview, approved}` requests publication of a nonempty, strictly increasing array of zero-based suggestion indices. Missing or invalid selections are rejected. Inspect the returned job status to determine the outcome. |
+| `/api/repos` | `{}` lists repository names from GitHub, history and saved settings. `github: false` indicates local results only. |
+| `/api/settings` | `{repo}` loads effective settings; `{repo, settings}` replaces overrides. An empty settings object restores defaults. |
 
-All endpoints below are relative to `/repos/{owner}/{repo}/pulls/{number}`. Use the GitHub REST API with JSON responses.
+## Job lifecycle
 
-1. GET the PR. Require state `open`. Capture `head.sha` and `base.sha`. Reject PRs over the API limit of 3,000 files before publishing.
-2. GET `/files` across all pages. Use each current `filename` and its unified `patch`. Skip deleted files and report eligible files missing a patch as skipped.
-3. For each hunk, reset the new-file counter to the number after `+` in the header. On an addition, analyze the text after the first `+` at the current line, then increment. Context advances the counter. Deletions and the no-newline marker leave it unchanged. Ignore headers outside hunks.
-4. Keep the first five distinct findings in file and patch order. Apply this limit before checking existing comments so an unchanged rerun cannot publish another batch. If there are no findings, finish without fetching comments.
-5. GET `/comments` across all pages. A duplicate must match `original_commit_id` (captured head SHA), `path`, `original_line` (new-file line), `side` (`RIGHT`) and `body` exactly. Use the same key within the run. If all selected findings are duplicates, finish without publishing.
-6. Immediately before publishing, GET the PR again. If it closed or either SHA changed, stop and request a rerun. This is a best-effort check, not an atomic guarantee. Send one POST to `/reviews` with the captured head SHA, `event: COMMENT` and all remaining suggestions in `comments`. Never submit an empty review. Never retry a POST automatically, even on timeout: GitHub may have accepted it.
-7. Print `published=N duplicate=N skipped=N` on success and exit 0, including when there are no findings. On failure, print the counts so far and a sanitized reason to stderr and exit 1.
+One background executor handles queued analyses in order. Publication is a separate, serialized action.
 
-### Counts
+| State | Meaning and next action |
+| --- | --- |
+| `queued` | Persisted before submission. Pending jobs resume on restart. |
+| `running` | Load the PR, verify the revision if checks are enabled, run checks and prepare suggestions. Interrupted analysis becomes `failed`. |
+| `ready` | Analysis finished. This does not mean every check passed. Only a nonempty preview can be published. |
+| `publishing` | Persisted before revalidation and submission. An interrupted publication becomes `unknown`. |
+| `published` | GitHub returned HTTP 200. Store the number of comments published. |
+| `failed` | Show the failed stage and a sanitized reason. Queue a new review after correcting the problem. |
+| `unknown` | Publication may have succeeded. Inspect GitHub before another attempt. Never retry automatically. |
 
-- `published`: number of comments in the review confirmed by HTTP 200. Report zero if publication is unconfirmed and flag an unknown outcome on timeout.
-- `duplicate`: repeated findings within the run plus selected findings already on GitHub. Count each suppressed occurrence once, even if multiple existing comments match.
-- `skipped`: eligible non-deleted files without a patch plus distinct findings beyond the five-finding limit. Do not count unrelated files or nonmatching lines.
+1. Fetch the open PR, capture `head.sha` and `base.sha`, and reject more than 3,000 changed files. Read all pages of `/files` and verify the total. Snapshot the effective repository settings.
+2. Start enabled checks automatically. With all checks disabled, skip Git fetch and prepare built-in diff suggestions from the GitHub patches alone.
+3. Accept only full 40- or 64-character hexadecimal Git IDs. Initialize a temporary bare repository for this job with the matching object format. Fetch `refs/pull/{number}/head` over HTTPS. Compare the fetched commit (`FETCH_HEAD`) with the captured `head.sha`. On mismatch, fail before executing any check. Never check out PR files on the host or in web.
+4. For each enabled check in order, stream `git archive --format=tar <verified-sha>` from that bare repository to a new container on stdin. Use the verified commit, not a moving ref. Do not treat an archive error as a successful check. Store each result. Remove the bare repository in cleanup on success, failure or timeout, including a failed fetch or SHA mismatch. Do not wait for report expiration.
+5. Prepare the preview. A failed or unavailable check does not by itself block publication. The UI warns about unsuccessful checks before confirmation.
 
-## Acceptance fixture
+## Checks, configuration and storage
 
-Given this patch in `src/app.clj`, the added comment is on new-file line 12.
+`resources/config.edn` controls the web listener, paths, allowed profiles and defaults. Its `:profiles` map defines trusted commands, images and timeout ceilings. The settings API returns profile names only. Repository overrides can change check flags, execution profile and limits, report retention and suggestion count, **not** commands, images, web listener or storage paths.
+
+| Check | Default | Current behavior |
+| --- | --- | --- |
+| Tests | On | `clojure -M:test` with trusted aliases and preloaded dependencies, not the PR’s `deps.edn`. |
+| Lint | On | Normalize clj-kondo JSON findings. Selected `unused-binding` findings can produce suggestions. |
+| SAST | On | Semgrep with `checks/debug.yaml` (`reviewlab.debug-print`). Findings are advisory. |
+| DAST | On | Start a temporary Reviewlab-compatible app. Check HTTP 200, CSP and `X-Content-Type-Options: nosniff` on loopback. No external target. |
+
+- Web invokes Docker CLI directly. No worker process, application socket, SSH execution or host execution fallback. Use the prebuilt `reviewlab-checks:local` image with `--pull=never`. Each check runs as nonroot with `--network=none`, a read-only root and private temporary storage. No host mounts, Docker socket, GitHub token, database or shared workspace. Remove the container after each attempt.
+- Defaults: profile `clojure`, 300 seconds per check, 1024 MiB RAM, 2 CPUs and 128 PIDs. Use the smaller of the job timeout and the check ceiling. Tests and the HTTP smoke check execute PR code. Offline checks cannot fetch missing dependencies or reach external services.
+- Check statuses: `disabled`, `passed`, `failed`, `timeout`, `unavailable`, `invalid report`. Keep bounded output (64 KiB). Parse only stdout as the report; stderr is diagnostic data. Check exit status independently. Missing, malformed or truncated scanner JSON cannot count as a clean result. Both streams can contain sensitive or misleading text. Never publish raw reports or diagnostics to GitHub.
+- RocksDB (`:storage :path`) stores job metadata, settings, check summaries, normalized findings, suggestions and publication state. Load raw output on demand from `:workdir/<id>/reports/<check>.json`. Log job transitions and sanitized Git errors, not raw check output. A fetch failure can occur before any report exists.
+- Only reports have a retention period (`:report-days`, default **30 days** from completion). Check expiration at startup and hourly between jobs. Delete only managed directories without following symlinks. Inspect for leftover containers and bare repositories after abrupt termination. Database findings and snippets remain sensitive after cleanup.
+
+## Suggestions and publication
+
+Only added lines in non-deleted `.clj`, `.cljs` and `.cljc` files are eligible. Use the current filename. Reset the new-file line number at each hunk. Additions and context advance it; deletions and the no-newline marker do not. Ignore headers outside hunks and skip lines containing triple backticks.
+
+- **Comment spacing:** match `^[ \t]*;;[A-Za-z]`, insert one space after `;;` and preserve the rest. This text rule can also match lines inside multiline strings.
+- **Unused argument:** require a clj-kondo `unused-binding` finding at the exact path, line and column of a simple single parameter on a `defn` or `defn-` line. Prefix the argument with `_`. Never treat a tool's message as replacement code.
+
+Keep distinct findings in file and patch order. Apply `:review :max-suggestions` (default **5**) **before** reading existing review comments. With no candidates, skip `/comments`. Otherwise read all pages and suppress exact matches on `original_commit_id`, `path`, `original_line`, `side: RIGHT` and `body`. Do not fill vacated slots from later findings.
+
+- `duplicate`: repeated findings in this run plus selected findings already present on GitHub. Count a suppressed occurrence only once.
+- `skipped`: eligible files missing a patch plus distinct findings over the limit.
+- `published`: comments confirmed by HTTP 200. Do not imply success when the result is unknown.
+
+**Approve** and **Reject** are reversible, page-local choices for each suggestion. Nothing is approved by default. **Publish review (N)** confirms only the approved suggestions, not the PR. Bind the preview to the PR path, head, base and pending suggestions. Re-fetch files and comments and recompute using stored check findings and the original limit. Do not rerun checks. Reject an empty or changed preview before selecting comments by index from the recomputed list. Immediately before posting, recheck open state and both SHAs. This is not atomic. Send one `POST /reviews` with `event: COMMENT`; never retry the POST or fall back to individual comments.
+
+### Acceptance fixture
+
+Given this patch in `src/app.clj`, the added comment is on new-file line 12:
 
 ```diff
 @@ -10,3 +10,4 @@
@@ -50,7 +102,7 @@ Given this patch in `src/app.clj`, the added comment is on new-file line 12.
  (def retries 3)
 ```
 
-Expect one POST to `/reviews` with this JSON body. Substitute the captured SHA.
+With no duplicate, expect no write before confirmation and one review after confirmation:
 
 ```json
 {
@@ -68,24 +120,24 @@ Expect one POST to `/reviews` with this JSON body. Substitute the captured SHA.
 }
 ```
 
-### Checks
+## Verification and remaining work
 
-Test the rule with spaces and tabs, already spaced comments, one or three semicolons, non-ASCII initials, digits, inline comments and triple backticks. Verify that later hunks reset line numbering and unchanged and deleted lines never produce findings.
+Run `clojure -M:test` for regression coverage. Stubbed GitHub writes and container execution do not verify deployment or live publication.
 
-Use stubbed HTTP responses to verify:
+### P0 — close the end-to-end review loop
 
-- Invalid arguments or a blank token cause no requests. A closed PR or 3,001 changed files cause no POST.
-- With no findings, skip `/comments`. A missing patch in an eligible file increments `skipped`.
-- Find a match on page two of `/files` and a duplicate on page two of `/comments`. A `LEFT` comment does not suppress a `RIGHT` suggestion.
-- With six distinct findings across files, submit one review with five comments. On HTTP 200 report `published=5 duplicate=0 skipped=1`. On an unchanged rerun, report `published=0 duplicate=5 skipped=1`.
-- A changed head, changed base or closed PR at recheck prevents publication.
-- A 422 or timeout results in exit 1 and `published=0`. Do not retry or fall back to individual comments.
-- A redirect causes no follow-up request. Neither stdout nor stderr reveals the token on 403 or 422, even if the response echoes it.
+- [ ] From a clean checkout, rebuild the dev container, verify workspace mounting and open `http://127.0.0.1:8080` from the host. With checks disabled, exercise queue, history and preview in a real browser. Verify the production UI through the loopback tunnel on port 8090.
+- [ ] On a trusted disposable GitHub PR, verify the fetched head SHA and archive contents, preview the fixture, confirm once and check that **Files changed** offers a one-line replacement. Verify no GitHub write when confirmation is cancelled.
+- [ ] With six distinct findings and the default limit, confirm five comments in one review and one skipped finding. Requeue the same revision: expect five duplicates, one skipped finding and no second review. Verify that a changed base or head blocks the old preview.
 
-In a disposable PR, confirm GitHub renders a one-line replacement under Files changed.
+### P1 — verify the check environments
 
-## Scope
+- [ ] Verify real JSON reports, source coordinates, the unused-argument suggestion and the debug-print finding. Missing tools must remain distinguishable from passing checks.
+- [ ] Deploy on the isolated VM. Verify only web has socket access and only loopback publishes the UI. Run all four checks and verify network isolation, limits, timeout and teardown. Confirm a moved ref prevents execution and no bare repository remains after success or failure.
+- [ ] Send valid scanner JSON on stdout with warnings on stderr. Verify parsing, truncation handling and absence of raw output in the GitHub review.
 
-Use a single Clojure entry point and a pure rule that returns a replacement string or nil. No server, database, webhook, checkout, or execution of PR code. Defer AI and external linters until native suggestions work end to end. The text rule cannot distinguish comments from lines inside multiline strings. Keep every change subject to human review.
+### Not implemented or committed to the MVP
+
+Additional language profiles, full security scanning, AI review, webhooks, multi-user authentication and automatic removal of database history are not part of the current workflow. Do not treat these as available capabilities.
 
 [Pull request files](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files) · [Review comments](https://docs.github.com/en/rest/pulls/comments#list-review-comments-on-a-pull-request) · [Create a review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)

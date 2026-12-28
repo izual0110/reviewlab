@@ -1,0 +1,6 @@
+rules:
+  - id: reviewlab.debug-print
+    languages: [generic]
+    message: Remove the debug print before merging.
+    severity: WARNING
+    pattern-regex: '\(println\s+"DEBUG"\s+'

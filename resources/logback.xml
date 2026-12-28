@@ -1,0 +1,31 @@
+<configuration>
+  <property name="pattern" value="%date{ISO8601,UTC}Z %-5level [%thread] %logger - %msg%n"/>
+  <appender name="STDERR" class="ch.qos.logback.core.ConsoleAppender">
+    <target>System.err</target>
+    <encoder><pattern>${pattern}</pattern></encoder>
+  </appender>
+  <root level="${LOG_LEVEL:-INFO}">
+    <appender-ref ref="STDERR"/>
+  </root>
+
+  <condition class="ch.qos.logback.core.boolex.IsPropertyDefinedCondition">
+    <key>reviewlab.log</key>
+  </condition>
+  <if>
+    <then>
+      <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>data/logs/${reviewlab.log}.log</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+          <fileNamePattern>data/logs/${reviewlab.log}.%d{yyyy-MM-dd,UTC}.%i.log.gz</fileNamePattern>
+          <maxFileSize>10MB</maxFileSize>
+          <maxHistory>14</maxHistory>
+          <totalSizeCap>100MB</totalSizeCap>
+        </rollingPolicy>
+        <encoder><pattern>${pattern}</pattern></encoder>
+      </appender>
+      <root level="${LOG_LEVEL:-INFO}">
+        <appender-ref ref="FILE"/>
+      </root>
+    </then>
+  </if>
+</configuration>

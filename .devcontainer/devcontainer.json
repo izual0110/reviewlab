@@ -1,10 +1,13 @@
 {
   "name": "${localWorkspaceFolderBasename}",
-  "build": { "dockerfile": "Dockerfile" },
-  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
-  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
+  "build": { "context": "..", "dockerfile": "../Dockerfile", "target": "dev" },
+  "containerEnv": {
+    "REVIEWLAB_MODE": "devcontainer",
+    "REVIEWLAB_PORT": "${localEnv:REVIEWLAB_PORT:8080}"
+  },
   "runArgs": [
+    "--publish=127.0.0.1:${localEnv:REVIEWLAB_PORT:8080}:${localEnv:REVIEWLAB_PORT:8080}",
+    "--memory=4g", "--pids-limit=1024",
     "--mount=type=bind,source=${localEnv:HOME}/.agents/skills,target=/root/.agents/skills,readonly"
-  ],
-  "shutdownAction": "stopContainer"
+  ]
 }

@@ -1,0 +1,20 @@
+{:web {:host "127.0.0.1" :port 8080}
+ :workdir "./data/workdir"
+ :storage {:path "./data/rocksdb"}
+ :profiles
+ {"clojure"
+   {:tests {:image "reviewlab-checks:local" :timeout 180
+            :command ["sh" "-ec" "cd /opt/project && exec clojure -M:test"]}
+    :lint {:image "reviewlab-checks:local" :timeout 90
+           :command ["sh" "/opt/scan.sh" "lint"]}
+    :sast {:image "reviewlab-checks:local" :timeout 120
+           :command ["sh" "/opt/scan.sh" "sast"]}
+    :dast {:image "reviewlab-checks:local" :timeout 90
+           :command ["sh" "/opt/smoke.sh"]}}}
+ :analysis {:tests {:enabled true}
+            :lint {:enabled true}
+            :sast {:enabled true}
+            :dast {:enabled true}}
+ :execution {:profile "clojure" :timeout 300 :memory-mb 1024 :cpus 2}
+ :retention {:report-days 30}
+ :review {:max-suggestions 5}}
