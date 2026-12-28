@@ -165,7 +165,8 @@
                       (assoc open-pr :base {:sha "new"})]]
       (with-redefs [reviewer/send-request (fn [req] (is (= "GET" (.method req))) [200 (json/write-str metadata)])]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"changed" (reviewer/publish! "token" pr result "id")))))
-    (doseq [[status message] [[422 #"^GitHub HTTP 422$"] [nil #"outcome unknown"]]]
+    (doseq [[status message] [[403 #"403 publishing review.*Pull requests: Read and write"]
+                                  [422 #"^GitHub HTTP 422$"] [nil #"outcome unknown"]]]
       (reset! posts 0)
       (with-redefs [reviewer/send-request (fn [req]
                                             (if (= "GET" (.method req))
@@ -176,8 +177,33 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo message (reviewer/publish! "token" pr result "id")))
         (is (= 1 @posts))))))
 
+(deftest github-publication-diagnostics
+  (let [pr {:path "/repos/org/repo/pulls/7" :head "abc" :base "def"}
+        result {:preview "id" :suggestions [{:path "app.clj" :line 1 :after ";; Fix"}]}]
+    (doseq [[message expected] [["Resource not accessible by personal access token" #"personal access token.*Read and write"]
+                                ["Resource not accessible by integration" #"GitHub App installation"]
+                                ["You have exceeded a secondary rate limit. secret" #"rate limit reached"]]]
+      (with-redefs [reviewer/send-request
+                    (fn [req]
+                      (if (= "GET" (.method req))
+                        [200 (json/write-str open-pr)]
+                        [403 (json/write-str {:message message :details "secret"})
+                         {"x-github-request-id" ["ABCD:1234"] "x-ratelimit-remaining" ["42"]}]))]
+        (let [reason (try (reviewer/publish! "token" pr result "id")
+                          (catch clojure.lang.ExceptionInfo e (::reviewer/reason (ex-data e))))]
+          (is (re-find expected reason))
+          (is (not (re-find #"secret" reason))))))))
+
 (deftest safe-github-errors
-  (doseq [status [301 403 422]]
+  (doseq [[headers hint] [[{} "Check repository access and token permissions."]
+                          [{"x-ratelimit-remaining" ["0"]} "GitHub rate limit reached. Wait before trying again."]
+                          [{"retry-after" ["60"]} "GitHub rate limit reached. Wait before trying again."]
+                          [{"x-github-sso" ["required; url=secret"]} "Authorize the token for the organization's SSO."]]]
+    (with-redefs [reviewer/send-request (constantly [403 "secret" headers])]
+      (is (= (str "GitHub HTTP 403 reading data. " hint)
+             (try (reviewer/fetch-pr url "token")
+                  (catch clojure.lang.ExceptionInfo e (::reviewer/reason (ex-data e))))))))
+  (doseq [status [301 422]]
     (with-redefs [reviewer/send-request (fn [_] [status "secret"])]
       (is (= (str "GitHub HTTP " status)
              (try (reviewer/fetch-pr url "token")

@@ -1,6 +1,7 @@
 (ns reviewer
   (:require [clojure.data.json :as json]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [clojure.tools.logging :as log])
   (:import [java.net URI]
            [java.net.http HttpClient HttpClient$Redirect HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
                       [java.nio.charset StandardCharsets]
@@ -61,7 +62,7 @@
 
 (defn send-request [request]
   (let [response (.send ^HttpClient @client request (HttpResponse$BodyHandlers/ofString))]
-    [(.statusCode response) (.body response)]))
+    [(.statusCode response) (.body response) (.map (.headers response))]))
 
 (defn- fail [reason]
   (throw (ex-info reason {::reason reason})))
@@ -72,11 +73,40 @@
       (.header "Accept" "application/vnd.github+json")
       (.header "Authorization" (str "Bearer " token))))
 
+(defn- forbidden-hint [publish? body headers]
+  ;; Match known errors only. GitHub messages and SSO URLs can contain private data.
+  (let [message (try (get (json/read-str body) "message") (catch Exception _ nil))]
+    (cond
+      (or (= "0" (first (get headers "x-ratelimit-remaining"))) (get headers "retry-after")
+          (and (string? message) (re-find #"(?i)rate limit" message)))
+      "GitHub rate limit reached. Wait before trying again."
+      (some-> (get headers "x-github-sso") first (str/starts-with? "required"))
+      "Authorize the token for the organization's SSO."
+      (= message "Resource not accessible by personal access token")
+      (str "GitHub denied access to this personal access token. Check repository selection and "
+           (if publish? "Pull requests: Read and write." "read permissions."))
+      (= message "Resource not accessible by integration")
+      "Check the GitHub App installation, repository access and Pull requests permissions."
+      publish? "Check token access to the base repository and Pull requests: Read and write."
+      :else "Check repository access and token permissions.")))
+
+(defn- check-response [^HttpRequest req [status body headers]]
+  (when-not (= 200 status)
+    (let [publish? (= "POST" (.method req))
+          reason (str "GitHub HTTP " status
+                      (when (= 403 status)
+                        (str (if publish? " publishing review. " " reading data. ")
+                             (forbidden-hint publish? body headers))))]
+      (log/warnf "%s %s: %s request-id=%s rate-remaining=%s"
+                 (.method req) (.getPath (.uri req)) reason
+                 (or (first (get headers "x-github-request-id")) "-")
+                 (or (first (get headers "x-ratelimit-remaining")) "-"))
+      (fail reason)))
+  body)
+
 (defn- get-json [token path]
-  (let [[status body] (send-request (.build (request token path)))]
-    (when-not (= 200 status)
-      (fail (str "GitHub HTTP " status)))
-    (json/read-str body :key-fn keyword)))
+  (let [req (.build (request token path))]
+    (json/read-str (check-response req (send-request req)) :key-fn keyword)))
 
 (defn repositories [token]
   (when-not (str/blank? token)
@@ -153,10 +183,10 @@
                  (.header "Content-Type" "application/json")
                  (.POST (HttpRequest$BodyPublishers/ofString (json/write-str payload)))
                  (.build))
-        [status] (try (send-request post)
+        response (try (send-request post)
                       (catch Exception _
                         (throw (ex-info "Publication outcome unknown." {::unknown true}))))]
-    (when-not (= 200 status) (fail (str "GitHub HTTP " status)))
+    (check-response post response)
     (count suggestions)))
 
 ;;Intentional review sample: missing space, unused argument and debug print.

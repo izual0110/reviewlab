@@ -151,7 +151,7 @@
             (with-redefs [reviewer/send-request (fn [_] [403 "secret"])]
               (let [job (await-job post (:id (second (post "/api/queue" input))))]
                 (is (= "failed" (:status job)))
-                (is (= "GitHub HTTP 403" (:error job))))))))
+                (is (= "GitHub HTTP 403 reading data. Check repository access and token permissions." (:error job))))))))
       (finally
         (web/stop app)
         (doseq [file (reverse (file-seq root))] (io/delete-file file))))))

@@ -204,6 +204,7 @@
     (let [job (lookup queue id)]
       (when-not (and (= "ready" (:status job)) (seq (:suggestions job)) (= preview (:preview job)))
         (throw (ex-info "Invalid approval." {::reviewer/reason "This review is not ready or the preview changed."})))
+      (log/infof "job=%s repo=%s publishing review" id (:repo job))
       (save! queue (assoc job :status "publishing"))
       (let [result (try
                      (let [pr (reviewer/fetch-pr (:url job) token)
