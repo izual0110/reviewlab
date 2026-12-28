@@ -189,7 +189,7 @@
     (check-response post response)
     (count approved)))
 
-;;Intentional review sample: missing space, unused argument and debug print.
+;; Intentional review sample: missing space, unused argument and debug print.
 (comment
   (defn review-example [value]
     (println "DEBUG" "review sample")))
