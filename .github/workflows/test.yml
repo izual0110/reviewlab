@@ -1,0 +1,19 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build Clojure environment
+        run: docker build --target clojure -t reviewlab-test .
+      - name: Run tests
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project reviewlab-test clojure -M:test
