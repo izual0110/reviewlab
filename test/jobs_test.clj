@@ -84,7 +84,7 @@
                               :settings {:retention {:source-days 1 :report-days 30}} :checks [check]})
           (is (not (contains? (first (jobs/history queue)) :expires-at)))
           (let [ahead (+ now day)]
-            (swap! (:index queue) assoc-in [id :summary :updated] ahead)
+            (swap! (:index queue) assoc-in [:entries id :summary :updated] ahead)
             (is (< ahead (:updated (#'jobs/save! queue (jobs/lookup queue id))))))
           (with-redefs [jobs/lookup (fn [& _] (is false "Read before expiry"))]
             (jobs/expire! queue (+ now day -1)))
@@ -101,6 +101,53 @@
           (with-redefs [jobs/lookup (fn [& _] (is false "Read after cleanup"))]
             (jobs/expire! queue (+ now (* 31 day))))
           (is (= [check] (:checks (jobs/lookup queue id)))))))))
+
+(deftest legacy-history-index
+  (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})
+        id (str (random-uuid))
+        now (System/currentTimeMillis)
+        job {:id id :created now :updated now :status "ready" :managed true :finished now
+             :source-expired true :settings {:retention {:report-days 1}} :files [{:filename "private.clj"}]}]
+    (.mkdirs (io/file (:workdir defaults) id "reports"))
+    (with-open [db (config/open-db defaults)]
+      (.put db (.getBytes (str "job/" id) "UTF-8") (.getBytes (pr-str job) "UTF-8"))
+      (let [queue (jobs/start db defaults nil)]
+        (.close (:worker queue))
+        (is (= job (jobs/lookup queue id)))
+        (is (some? (.get db (.getBytes (str "summary/" id) "UTF-8"))))))
+    (with-open [db (config/open-db defaults)]
+      (let [queue (with-redefs [reports/next-expiry (fn [_] (is false "Rebuilt an existing summary"))]
+                    (jobs/start db defaults nil))]
+        (with-open [_worker (:worker queue)]
+          (is (= [(select-keys job [:id :created :updated :status])] (jobs/history queue)))
+          (jobs/expire! queue (+ now 86400000))
+          (is (:reports-expired (jobs/lookup queue id))))))))
+
+(deftest paged-history
+  (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})
+        save (fn [queue id] (#'jobs/save! queue {:id id :created 1 :status "ready"}))]
+    (with-open [db (config/open-db defaults)]
+      (let [queue (jobs/start db defaults nil)]
+        (with-open [_worker (:worker queue)]
+          (is (= 0 (:size (jobs/history-page queue {}))))
+          (doseq [n (range 101)] (save queue (format "%03d" n)))
+          (let [first-page (jobs/history-page queue {})
+                second-page (jobs/history-page queue {:start (:older first-page)})
+                last-page (jobs/history-page queue {:start (:older second-page)})
+                known (mapv (fn [[_ job]] [(:id job) (:updated job)]) (:changes first-page))]
+            (is (= [50 50 1] (mapv :size [first-page second-page last-page])))
+            (is (= (map :id (jobs/history queue))
+                   (map (comp :id second) (mapcat :changes [first-page second-page last-page]))))
+            (is (nil? (:older last-page)))
+            (is (= (:older first-page) (:newer last-page)))
+            (is (nil? (:newer second-page)))
+            (is (empty? (:changes (jobs/history-page queue {:known known}))))
+            (let [updated (save queue "100")]
+              (is (= [[0 updated]] (:changes (jobs/history-page queue {:known known})))))
+            (save queue "101")
+            (let [changes (:changes (jobs/history-page queue {:known known}))]
+              (is (= "101" (:id (second (first changes)))))
+              (is (= [2 1] (nth changes 2))))))))))
 
 (deftest restart-queue
   (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})

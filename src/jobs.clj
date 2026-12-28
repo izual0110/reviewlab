@@ -10,7 +10,7 @@
   (:import [java.nio.charset StandardCharsets]
            [java.util Base64]
            [java.util.concurrent Executors ExecutorService TimeUnit]
-           [org.rocksdb RocksDB WriteOptions]))
+           [org.rocksdb RocksDB WriteBatch WriteOptions]))
 
 (defn- bytes-of [^String s] (.getBytes s StandardCharsets/UTF_8))
 
@@ -18,25 +18,61 @@
   {:summary (select-keys job [:id :url :repo :created :updated :status :stage])
    :expires-at (reports/next-expiry job)})
 
+(defn- order-key [{:keys [created id]}] [(or created 0) id])
+
+(defn- add-entry [index {:keys [summary] :as entry}]
+  (let [id (:id summary)]
+    (cond-> (assoc-in index [:entries id] entry)
+      (not (contains? (:entries index) id)) (update :order conj (order-key summary)))))
+
 (defn- save! [{:keys [^RocksDB db index]} job]
   ;; Polling uses :updated as a version, even for writes in the same millisecond.
-  (let [previous (get-in @index [(:id job) :summary])
-        updated (assoc job :updated (max (System/currentTimeMillis) (inc (or (:updated previous) 0))))]
-    (with-open [opts (doto (WriteOptions.) (.setSync true))]
-      (.put db opts (bytes-of (str "job/" (:id job))) (bytes-of (pr-str updated))))
+  (let [id (:id job)
+        previous (get-in @index [:entries id :summary])
+        updated (assoc job :updated (max (System/currentTimeMillis) (inc (or (:updated previous) 0))))
+        entry (index-entry updated)]
+    (with-open [opts (doto (WriteOptions.) (.setSync true))
+                batch (WriteBatch.)]
+      (.put batch (bytes-of (str "job/" id)) (bytes-of (pr-str updated)))
+      (.put batch (bytes-of (str "summary/" id)) (bytes-of (pr-str entry)))
+      (.write db opts batch))
     (when (or (not= (:stage previous) (:stage job)) (not= (:status previous) (:status job)))
       (log/logf (if (:error job) :error :info) "job=%s status=%s stage=%s"
                 (:id job) (:status job) (or (:stage job) "-")))
-    (swap! index assoc (:id job) (index-entry updated))
+    (swap! index add-entry entry)
     updated))
 
 (defn lookup [{:keys [^RocksDB db index]} id]
-  (when (contains? @index id)
+  (when (contains? (:entries @index) id)
     (when-let [data (.get db (bytes-of (str "job/" id)))]
       (edn/read-string (String. ^bytes data StandardCharsets/UTF_8)))))
 
 (defn history [{:keys [index]}]
-  (sort-by :created > (map :summary (vals @index))))
+  (let [{:keys [entries order]} @index]
+    (map (fn [[_ id]] (:summary (entries id))) (rseq order))))
+
+(defn history-page [{:keys [index]} {:keys [start known]}]
+  (let [{:keys [entries order]} @index
+        limit 50
+        cursor (some-> (entries start) :summary order-key)]
+    (when-not (and (or (nil? start) cursor)
+                   (or (nil? known)
+                       (and (vector? known) (<= (count known) limit)
+                            (every? #(and (vector? %) (= 2 (count %)) (string? (first %))
+                                          (or (nil? (second %)) (nat-int? (second %)))) known))))
+      (throw (ex-info "Invalid history page." {::reviewer/reason "Invalid history page."})))
+    (let [rows (if cursor (rsubseq order <= cursor) (rseq order))
+          page (take limit rows)
+          positions (zipmap known (range))
+          newer (when cursor (take (inc limit) (subseq order > cursor)))]
+      {:total (count order) :size (count page)
+       :older (second (nth rows limit nil))
+       :newer (when (> (count newer) limit) (second (nth newer (dec limit))))
+       :changes (keep-indexed (fn [i [_ id]]
+                                (let [job (:summary (entries id))
+                                      old (positions [id (:updated job)])]
+                                  (when (not= i old) [i (or old job)])))
+                              page)})))
 
 (defn report [{:keys [db defaults] :as queue} id name]
   (locking db
@@ -44,12 +80,12 @@
       (reports/load-output (io/file (:workdir defaults) id) job name))))
 
 (defn expire! [{:keys [db defaults index] :as queue} now]
-  (doseq [[id {:keys [expires-at]}] @index
+  (doseq [[id {:keys [expires-at]}] (:entries @index)
           :when (and expires-at (<= expires-at now) (parse-uuid id))]
     (try
       (locking db
         ;; Publication may have started since the index snapshot.
-        (when-not (#{"queued" "running" "publishing"} (get-in @index [id :summary :status]))
+        (when-not (#{"queued" "running" "publishing"} (get-in @index [:entries id :summary :status]))
           (let [job (lookup queue id)
                 updated (reports/expire! (io/file (:workdir defaults) id) job now)]
             (when (not= job updated) (save! queue updated)))))
@@ -179,12 +215,19 @@
                                         :id (str (random-uuid)) :status "queued" :created (System/currentTimeMillis)))))))
 
 (defn start [^RocksDB db defaults token]
-  (let [index (atom {})]
+  (let [index (atom {:entries {} :order (sorted-set)})]
     (with-open [it (.newIterator db)]
       (.seek it (bytes-of "job/"))
       (while (and (.isValid it) (str/starts-with? (String. (.key it) StandardCharsets/UTF_8) "job/"))
-        (let [job (edn/read-string (String. (.value it) StandardCharsets/UTF_8))]
-          (swap! index assoc (:id job) (index-entry job)))
+        (let [id (subs (String. (.key it) StandardCharsets/UTF_8) 4)
+              key (bytes-of (str "summary/" id))
+              entry (if-let [data (.get db key)]
+                      (edn/read-string (String. ^bytes data StandardCharsets/UTF_8))
+                      ;; Backfill old databases incrementally; interrupted upgrades can resume.
+                      (let [entry (index-entry (edn/read-string (String. (.value it) StandardCharsets/UTF_8)))]
+                        (.put db key (bytes-of (pr-str entry)))
+                        entry))]
+          (swap! index add-entry entry))
         (.next it))
       (.status it))
     (let [worker (Executors/newSingleThreadScheduledExecutor)

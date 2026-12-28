@@ -66,6 +66,13 @@
         (let [post #(request client url %1 url %2)]
           (is (= 404 (first (post "/api/run" {:id (:id legacy) :head "abc" :run true}))))
           (is (= "failed" (:status (second (post "/api/job" {:id (:id legacy)})))))
+          (let [[status page] (post "/api/queue" {:start nil})
+                [position summary] (first (:changes page))]
+            (is (= [200 1 1 0 (:id legacy)] [status (:total page) (:size page) position (:id summary)]))
+            (is (= [200 (assoc page :changes [])]
+                   (post "/api/queue" {:start nil :known [[(:id summary) (:updated summary)]]}))))
+          (doseq [invalid [{:start "missing"} {:start nil :known [1]} {:start nil :known (repeat 51 ["id" 1])}]]
+            (is (= 400 (first (post "/api/queue" invalid)))))
           (doseq [path ["/" "/style.css" "/app.js"]]
             (let [[status content] (request client url path nil nil)]
               (is (= 200 status))

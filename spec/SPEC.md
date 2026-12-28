@@ -30,12 +30,14 @@ All routes below use same-origin `POST` with `Content-Type: application/json`. T
 
 | Route | Request and result |
 | --- | --- |
-| `/api/queue` | `{url}` creates a job (202); `{}` lists summaries, newest first. |
+| `/api/queue` | `{url}` creates a job (202); `{}` lists all summaries. `{start, known}` requests a page of up to 50 summaries, newest first. |
 | `/api/job` | `{id}` returns the stored job, including settings, revisions, files, checks and suggestions when available. |
 | `/api/report` | `{id, name}` returns the stored check output. Unknown or expired reports return 404. |
 | `/api/approve` | `{id, preview, approved}` requests publication of a nonempty, strictly increasing array of zero-based suggestion indices. Missing or invalid selections are rejected. Inspect the returned job status to determine the outcome. |
 | `/api/repos` | `{}` lists repository names from GitHub, history and saved settings. `github: false` indicates local results only. |
 | `/api/settings` | `{repo}` loads effective settings; `{repo, settings}` replaces overrides. An empty settings object restores defaults. |
+
+For a page, send `start: null` for the newest jobs or the inclusive job ID from `older` or `newer`. A null `older` means the end; a null `newer` returns to the newest page. Ties on creation time use descending job ID. `known` is an optional array of `[id, updated]` pairs in the order currently displayed. The response contains `total`, `size`, `older`, `newer` and `changes`. Copy the previous page to `size` slots and apply each `[position, value]`: an object is a new or updated summary; an integer references a slot in the original page. Positions are zero-based.
 
 ## Job lifecycle
 

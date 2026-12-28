@@ -81,6 +81,7 @@ unit tests, not Docker checks. Disable all checks for diff-only reviews or run
    checks, including on failure. No submodules or Git LFS objects are fetched.
    With all checks disabled, built-in diff analysis needs no Git fetch.
 3. Select a job in **History** to inspect checks, logs, files and suggested fixes.
+   Use **Older** and **Newer** to move between pages of 50 jobs.
    A `ready` job has finished analysis; individual checks can still have failed
    or been unavailable. On added `.clj`, `.cljs` and `.cljc` lines the built-in
    rule suggests `;;TODO` → `;; TODO` (also possible in multiline strings).
@@ -96,7 +97,9 @@ unit tests, not Docker checks. Disable all checks for diff-only reviews or run
    If the outcome is unknown, check GitHub before queueing another review.
 
 RocksDB stores job status, timestamps, revisions, file metadata, settings, check
-results, suggestions and publication state. After restart, queued work resumes;
+results, suggestions and publication state. On the first start with an existing
+DB, Reviewlab builds compact history entries automatically. Subsequent writes
+save the job and its history entry atomically. After restart, queued work resumes;
 interrupted analysis is marked failed and interrupted publication is marked
 unknown. Raw check output is in `:workdir/<job-id>/reports/<check>.json` and
 is loaded on demand. The queue checks expiration on startup and hourly, between
@@ -150,7 +153,9 @@ Keep `GITHUB_TOKEN` in the server environment.
 
 ## Development
 
-Run the tests with the Clojure CLI and JDK 27. No GitHub token is needed.
+GitHub Actions runs the tests on pushes and pull requests using the `clojure`
+stage of the Dockerfile. To run them locally, use the Clojure CLI and JDK 27.
+No GitHub token is needed.
 
 ```sh
 clojure -M:test

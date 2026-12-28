@@ -213,6 +213,7 @@ const active = job => ['queued', 'running', 'publishing'].includes(job.status);
 const pending = new Set();
 const approvalErrors = new Map();
 let jobs = [];
+let pageStart = null;
 let selected = null;
 let current = null;
 let generation = 0;
@@ -224,8 +225,17 @@ function titleOf(job) {
   return match ? `${job.repo || match[1]} #${match[2]}` : job.repo || job.url;
 }
 
+function openPage(start, id = null) {
+  selectionVersion++;
+  pageStart = start;
+  jobs = [];
+  byId('pages').hidden = true;
+  select(id);
+  byId('pr-status').textContent = 'Loading reviews…';
+  refresh();
+}
+
 function renderHistory() {
-  byId('job-count').textContent = jobs.length;
   const list = byId('jobs');
   const rows = new Map(Array.from(list.children, row => [row.dataset.id, row]));
   jobs.forEach((job, index) => {
@@ -321,15 +331,26 @@ async function refresh(force = false) {
   const version = ++generation;
   let retry = false;
   try {
-    const result = await post('/api/queue', {});
+    const known = jobs.map(job => [job.id, job.updated]);
+    const result = await post('/api/queue', { start: pageStart, known });
     if (version !== generation) return;
-    jobs = result.jobs;
+    const next = jobs.slice(0, result.size);
+    for (const [index, change] of result.changes) {
+      next[index] = typeof change === 'number' ? jobs[change] : change;
+    }
+    jobs = next;
+    byId('job-count').textContent = result.total;
+    byId('pages').hidden = !pageStart && !result.older;
+    byId('newer').disabled = !pageStart;
+    byId('older').disabled = !result.older;
+    byId('newer').onclick = () => openPage(result.newer);
+    byId('older').onclick = () => openPage(result.older);
     byId('queue-error').textContent = '';
     let summary = jobs.find(job => job.id === selected);
     if (!summary) {
       summary = jobs[0];
       select(summary?.id ?? null);
-    } else renderHistory();
+    } else if (result.changes.length) renderHistory();
     if (!summary) return;
     if (current && current.updated > summary.updated) {
       jobs[jobs.indexOf(summary)] = current;
@@ -399,8 +420,8 @@ lookup.addEventListener('submit', async event => {
     const job = await post('/api/queue', { url: url.value.trim() });
     if (!job.id) throw new Error('The server returned an invalid job.');
     url.value = '';
-    if (version === selectionVersion) select(job.id);
-    refresh();
+    if (version === selectionVersion) openPage(null, job.id);
+    else refresh();
   } catch (error) {
     byId('pr-error').textContent = error.message;
   } finally {

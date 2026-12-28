@@ -43,9 +43,10 @@
     (case path
       "/api/repos" (repositories queue)
       "/api/settings" (settings db defaults body)
-      "/api/queue" (if (contains? body :url)
-                     (response 202 (jobs/enqueue! queue url))
-                     (response 200 {:jobs (jobs/history queue)}))
+      "/api/queue" (cond
+                     (contains? body :url) (response 202 (jobs/enqueue! queue url))
+                     (contains? body :start) (response 200 (jobs/history-page queue body))
+                     :else (response 200 {:jobs (jobs/history queue)}))
       "/api/job" (if-let [job (jobs/lookup queue id)]
                    (response 200 job)
                    (response 404 {:error "Review not found."}))
