@@ -1,0 +1,18 @@
+services:
+  ai-review:
+    build: ./ai-review
+    image: reviewlab-ai:local
+    pull_policy: never
+    scale: 0
+  web:
+    environment:
+      AI_REPOS: ${AI_REPOS:?Set the repository allowlist}
+      AI_BASE_URL: ${AI_BASE_URL:?Set the provider API root}
+      AI_MODEL: ${AI_MODEL:?Set the model name}
+      AI_PROMPT: ${AI_PROMPT:?Set the review prompt}
+    secrets:
+      - AI_API_KEY
+
+secrets:
+  AI_API_KEY:
+    file: ${AI_API_KEY_FILE:?Set the path to the provider key file}
