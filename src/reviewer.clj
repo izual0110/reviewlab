@@ -152,7 +152,7 @@
         (fail "Invalid repository revision."))
       {:repo repo :path path :branch branch :head (:sha commit) :tree tree})))
 
-(defn- eligible? [{:keys [filename status]}]
+(defn eligible? [{:keys [filename status]}]
   (and (not= "removed" status) (re-find #"\.clj[sc]?$" filename)))
 
 (defn fetch-pr [url token]
@@ -283,13 +283,16 @@
       (when-not (pos-int? (:number pr)) (throw (ex-info "PR outcome unknown." {::unknown true})))
       (str "https://github.com/" repo "/pull/" (:number pr)))))
 
-(defn publish! [token {:keys [path head base]} {:keys [suggestions preview]} confirmation approved]
-  (when-not (and (seq suggestions) (seq approved) (= preview confirmation))
-    (fail "Suggestions changed. Analyze the pull request again."))
+(defn verify-pr! [token {:keys [path head base]}]
   (let [current (get-json token path)]
     (when-not (and (= "open" (:state current)) (= head (get-in current [:head :sha]))
                    (= base (get-in current [:base :sha])))
-      (fail "Pull request changed. Analyze it again.")))
+      (fail "Pull request changed. Analyze it again."))))
+
+(defn publish! [token {:keys [path head] :as pr} {:keys [suggestions preview]} confirmation approved]
+  (when-not (and (seq suggestions) (seq approved) (= preview confirmation))
+    (fail "Suggestions changed. Analyze the pull request again."))
+  (verify-pr! token pr)
   (let [payload (review head (map inline-comment (mapv suggestions approved)))
         post (-> (request token (str path "/reviews"))
                  (.header "Content-Type" "application/json")

@@ -51,6 +51,30 @@ share the host kernel. Do not treat them as a security boundary for hostile code
    both loopback endpoints. Use the exact address, not `localhost`: the server
    validates `Host` and the API checks `Origin`.
 
+## Optional AI review
+
+Off by default. Each eligible PR analysis sends Clojure patches, including context and deleted lines, to an external provider. This may expose secrets and incur charges. Only enable it for approved repositories. [Contract and limits](spec/AI_REVIEW.md).
+
+1. Store the provider key **outside the checkout** in a file readable by web (UID 10001). Export `AI_API_KEY_FILE` with its absolute path, not the key. Compose mounts it as `/run/secrets/AI_API_KEY` in web only.
+2. Set the API root (including the version prefix), model, prompt and exact, case-sensitive repository names. For example:
+
+   ```sh
+   export AI_BASE_URL=https://model.example/v1
+   export AI_MODEL=review-model
+   export AI_PROMPT='Report correctness bugs. Explain the failing input and its effect.'
+   export AI_REPOS=org/repo,org/other
+   ```
+
+3. Provision a dedicated Docker network `reviewlab-ai-egress` on the VM. Enforce and test outbound access **only** to the provider's HTTPS endpoint with VM network policy. Set the network label `reviewlab.ai.endpoint` to the exact `AI_BASE_URL` to attest to that policy. The label does not filter traffic. Do not use an unrestricted bridge. Missing network or mismatched label prevents launch.
+4. Use the optional Compose file for both build and startup:
+
+   ```sh
+   docker compose -f compose.yaml -f compose.ai.yaml build
+   docker compose -f compose.yaml -f compose.ai.yaml up -d
+   ```
+
+Queue a PR and inspect **AI review**. Findings are advisory and never published. To disable AI, recreate web with the base Compose file only. Run client tests with `python3 -B -m unittest discover -s ai-review` (Python 3.11+).
+
 ## Local development
 
 For trusted development only, install JDK 27, Clojure CLI, Git and Docker CLI

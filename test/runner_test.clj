@@ -41,6 +41,33 @@
                                 (ProcessBuilder. ["sh" "-c" (if (= "run" (first args)) script "exit 0")]))]
     (run header)))
 
+(deftest isolated-ai-run
+  (let [network (apply str (repeat 64 "a"))
+        calls (atom [])
+        script (atom "cat")
+        run #(runner/ai! request % (.getBytes "private-envelope" "UTF-8"))]
+    (with-redefs [runner/docker-process
+                  (fn [args]
+                    (swap! calls conj (vec args))
+                    (ProcessBuilder. ["sh" "-c" (case (first args)
+                                                  "network" (str "echo " network " https://example.org")
+                                                  "run" @script
+                                                  "rm" "exit 0")]))]
+      (is (= {:status "unavailable"} (run "https://other.example")))
+      (is (= ["network"] (map first @calls)))
+      (is (= {:output "private-envelope"} (run "https://example.org")))
+      (let [[start cleanup] (take-last 2 @calls)]
+        (is (every? (set start) [(str "--network=" network) "--read-only" "--pull=never"
+                                 "--cap-drop=ALL" "--log-driver=none" "reviewlab-ai:local"]))
+        (is (not (.contains (pr-str @calls) "private-envelope")))
+        (is (= ["rm" "--force" (nth start 3)] cleanup)))
+      (doseq [[cmd status] [["cat >/dev/null; exit 2" "invalid report"]
+                            ["cat >/dev/null; exit 125" "unavailable"]
+                            ["cat >/dev/null; exit 1" "failed"]
+                            ["cat >/dev/null; head -c 65537 /dev/zero" "invalid report"]]]
+        (reset! script cmd)
+        (is (= {:status status} (run "https://example.org")))))))
+
 (deftest archive-and-command
   (let [calls (atom [])
         result (check "tar -xOf -" calls request)

@@ -111,6 +111,33 @@ function addReport(check, id, name, expired) {
   check.append(button, log);
 }
 
+function findingList(findings) {
+  const results = document.createElement('ul');
+  for (const { path, line, rule, message, severity } of findings) {
+    const item = document.createElement('li');
+    item.append(span('name', [path, line].filter(value => value != null).join(':')));
+    if (severity) item.append(span('status', severity));
+    if (rule) item.append(span('rule', rule));
+    item.append(span('message', message));
+    results.append(item);
+  }
+  return results;
+}
+
+function renderAI(ai) {
+  const panel = byId('ai-panel');
+  const result = byId('ai-result');
+  result.replaceChildren();
+  panel.hidden = !ai || ai.status === 'disabled';
+  if (panel.hidden) return;
+  result.append(stateLabel(ai.status));
+  if (ai.reason) result.append(': ', ai.reason);
+  if (ai.status === 'passed') {
+    if (ai.findings?.length) result.append(findingList(ai.findings));
+    else result.append(' — No findings.');
+  }
+}
+
 function renderChecks({ id, checks = [], 'reports-expired': expired }) {
   const unavailable = 'No result. Check Docker access and the configured image.';
   const list = byId('checks');
@@ -125,18 +152,7 @@ function renderChecks({ id, checks = [], 'reports-expired': expired }) {
     if (duration != null) row.append(span('duration', `${duration} ms`));
     row.append(stateLabel(status));
     check.append(row);
-    if (findings?.length) {
-      const results = document.createElement('ul');
-      for (const { path, line, rule, message, severity } of findings) {
-        const item = document.createElement('li');
-        item.append(span('name', [path, line].filter(value => value != null).join(':')));
-        if (severity) item.append(span('status', severity));
-        if (rule) item.append(span('rule', rule));
-        item.append(span('message', message));
-        results.append(item);
-      }
-      check.append(results);
-    }
+    if (findings?.length) check.append(findingList(findings));
     if (report) addReport(check, id, name, expired);
     if (output) {
       const log = document.createElement('pre');
@@ -325,6 +341,7 @@ function renderJob(job) {
   byId('analysis').hidden = !job.suggestions;
   if (filesChanged) renderFiles(job.files ?? []);
   if (checksChanged) renderChecks(job);
+  renderAI(job.ai);
   renderSuggestions(job);
   if (!publish.hidden) byId('review-status').append(job.repository
     ? ` Create a branch and pull request into ${job.branch} with approved fixes only.`

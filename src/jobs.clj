@@ -1,5 +1,6 @@
 (ns jobs
-  (:require [clojure.edn :as edn]
+  (:require [ai :as ai]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
@@ -216,7 +217,11 @@
                  :files (when-not (:repository job)
                           (mapv #(select-keys % [:filename :status :additions :deletions]) (:files pr))))
         (let [lines (when fetch? (checks! defaults token @progress record!))
-              _ (when fetch? (record! :stage "Preparing suggestions"))
+              ai? (and (not (:repository job)) (ai/enabled? (:repo pr)))
+              _ (when ai?
+                  (record! :stage "AI review")
+                  (record! :ai (ai/review! token pr (:execution settings))))
+              _ (when (or fetch? ai?) (record! :stage "Preparing suggestions"))
               analysis (if (:repository job)
                          (reviewer/analyze-repo @progress lines limit)
                          (reviewer/analyze token (assoc pr :checks (:checks @progress)) limit))]

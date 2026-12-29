@@ -35,20 +35,23 @@
     (.retainAll (.keySet (.environment builder)) ["PATH" "HOME" "LANG"])
     builder))
 
-(defn- container ^ProcessBuilder [id {:keys [image command memory-mb cpus]}]
+(defn- docker-run [id network {:keys [memory-mb cpus]}]
   ;; Docker can inject proxies from the client's config even without -e.
   (let [proxies ["HTTP_PROXY" "HTTPS_PROXY" "FTP_PROXY" "ALL_PROXY" "NO_PROXY"
                  "http_proxy" "https_proxy" "ftp_proxy" "all_proxy" "no_proxy"]]
-    (docker-process (concat ["run" "--rm" "--name" id "--pull=never" "--interactive"
-                           "--log-driver=none" "--network=none" "--read-only" "--user=65534:65534"
+    (concat ["run" "--rm" "--name" id "--pull=never" "--interactive"
+                           "--log-driver=none" (str "--network=" network) "--read-only" "--user=65534:65534"
                            "--cap-drop=ALL" "--security-opt=no-new-privileges"
                            "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777" "--env=HOME=/tmp"
                            (str "--cpus=" cpus) "--pids-limit=128"
                            (str "--memory=" memory-mb "m") (str "--memory-swap=" memory-mb "m")]
-                          (map #(str "--env=" % "=") proxies)
+                          (map #(str "--env=" % "=") proxies))))
+
+(defn- container ^ProcessBuilder [id {:keys [image command] :as spec}]
+  (docker-process (concat (docker-run id "none" spec)
                           ["--entrypoint=/bin/sh" "--" image "-c"
                            "mkdir /tmp/work && cd /tmp/work && tar -xf - && cat >/dev/null || exit 125; exec \"$@\" </dev/null"
-                           "check"] command))))
+                           "check"] command)))
 
 (defn- output [^InputStream stream]
   (with-open [in stream]
@@ -69,6 +72,42 @@
         (.waitFor rm 3 TimeUnit/SECONDS)
         (finally (when (.isAlive rm) (.destroyForcibly (.toHandle rm))))))
     (catch java.io.IOException _ nil)))
+
+(defn- ai-network [endpoint]
+  ;; The VM operator attests to the outbound policy. Pin the inspected network by ID.
+  (let [builder (docker-process ["network" "inspect" "--format"
+                                 "{{.Id}} {{index .Labels \"reviewlab.ai.endpoint\"}}"
+                                 "reviewlab-ai-egress"])
+        p (.start (.redirectError builder ProcessBuilder$Redirect/DISCARD))]
+    (try
+      (when (and (.waitFor p 3 TimeUnit/SECONDS) (zero? (.exitValue p)))
+        (let [[id url] (str/split (str/trim (slurp (.getInputStream p))) #" " 2)]
+          (when (and (re-matches #"[0-9a-f]{64}" id) (= url endpoint)) id)))
+      (finally (when (.isAlive p) (.destroyForcibly p))))))
+
+(defn ai! [execution endpoint ^bytes input]
+  (if-let [network (ai-network endpoint)]
+    (let [id (str "reviewlab-ai-" (random-uuid))
+          builder (docker-process (concat (docker-run id network execution) ["--" "reviewlab-ai:local"]))
+          p (.start (.redirectError builder ProcessBuilder$Redirect/DISCARD))]
+      (try
+        (let [sent (future (with-open [out (.getOutputStream p)] (.write out input)) true)
+              stdout (future (output (.getInputStream p)))]
+          (if-not (.waitFor p (min 120 (:timeout execution)) TimeUnit/SECONDS)
+            {:status "timeout"}
+            (case (.exitValue p)
+              0 (let [[text truncated?] (deref stdout 1000 nil)]
+                  (if (and (deref sent 1000 false) text (not truncated?))
+                    {:output text}
+                    {:status "invalid report"}))
+              2 {:status "invalid report"}
+              (3 125 126 127) {:status "unavailable"}
+              4 {:status "timeout"}
+              {:status "failed"})))
+        (finally
+          (when (.isAlive p) (.destroyForcibly (.toHandle p)))
+          (cleanup! id))))
+    {:status "unavailable"}))
 
 (defn- run-check [dir head id {:keys [timeout image] :as spec}]
   (let [deadline (+ (System/nanoTime) (* timeout 1000000000))

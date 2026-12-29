@@ -1,5 +1,6 @@
 (ns jobs-test
-  (:require [clojure.java.io :as io]
+  (:require [ai :as ai]
+            [clojure.java.io :as io]
             [clojure.test :refer [deftest is use-fixtures]]
             [config :as config]
             [clojure.data.json :as json]
@@ -149,6 +150,58 @@
             (let [changes (:changes (jobs/history-page queue {:known known}))]
               (is (= "101" (:id (second (first changes)))))
               (is (= [2 1] (nth changes 2))))))))))
+
+(deftest advisory-review
+  (let [defaults (assoc (config/load-config) :analysis {} :storage {:path (str *root* "/db")})
+        file {:filename "app.clj" :additions 1 :patch "@@ -1 +1,2 @@\n context\n+;;TODO"}
+        pr {:repo "org/repo" :path "/repos/org/repo/pulls/7" :head "a" :base "b"
+            :files [file (assoc file :filename "other.txt") (assoc file :status "removed")]}
+        finding {:path "app.clj" :line 2 :message "Check this"}
+        calls (atom 0)
+        reply (atom {:output (json/write-str {:findings [finding]})})
+        current (atom {:state "open" :head {:sha "a"} :base {:sha "b"}})]
+    (with-open [db (config/open-db defaults)]
+      (let [queue (jobs/start db defaults "github-secret")
+            run (fn [id]
+                  (#'jobs/process! queue {:id id :created 1})
+                  (jobs/lookup queue id))]
+        (with-open [_worker (:worker queue)]
+          (with-redefs [reviewer/fetch-pr (fn [_ _] pr)
+                        reviewer/get-json (fn [_ path] (if (= path (:path pr)) @current []))
+                        ai/enabled? #{"org/repo"}
+                        ai/configuration (fn [] {:base_url "https://example.org" :api_key "model-secret"
+                                                 :model "test" :prompt "Review"})
+                        runner/ai! (fn [_ _ input]
+                                     (swap! calls inc)
+                                     (let [body (String. ^bytes input "UTF-8")]
+                                       (is (not (.contains body "github-secret")))
+                                       (is (= [{:path "app.clj" :patch (:patch file)}]
+                                              (:files (json/read-str body :key-fn keyword)))))
+                                     @reply)]
+            (let [job (run "ok")]
+              (is (= {:status "passed" :findings [finding]} (:ai job)))
+              (is (= 1 (count (:suggestions job))))
+              (is (not (.contains (pr-str job) "secret")))
+              (reset! reply {:status "timeout"})
+              (let [failed (run "timeout")]
+                (is (= "ready" (:status failed)))
+                (is (= "timeout" (get-in failed [:ai :status])))
+                (is (= (:preview job) (:preview failed)))))
+            (with-redefs [ai/enabled? #{}] (is (nil? (:ai (run "disabled")))))
+            (swap! current assoc-in [:base :sha] "changed")
+            (is (= "failed" (:status (run "stale"))))
+            (doseq [files [[] [(dissoc file :patch)] [(assoc file :patch (apply str (repeat 131072 "a")))]]]
+              (is (= "skipped" (:status (ai/review! "token" (assoc pr :files files) {})))))
+            (is (= 2 @calls))))))))
+
+(deftest ai-report-validation
+  (let [parse #(#'ai/report [{:path "a.clj" :patch "@@ -1 +1,2 @@\n context\n+code"}] %)
+        finding {:path "a.clj" :line 2 :message "Problem"}]
+    (is (= {:status "passed" :findings []} (parse "{\"findings\":[]}")))
+    (doseq [text (concat ["{" "{\"findings\":[]} extra"]
+                         (for [change [{:line 1} {:line 2.0} {:path "b.clj"} {:message " "} {:extra true}]]
+                           (json/write-str {:findings [finding (merge finding change)]})))]
+      (is (= "invalid report" (:status (parse text)))))))
 
 (deftest restart-queue
   (let [defaults (assoc (config/load-config) :workdir (str *root* "/work") :storage {:path (str *root* "/db")})

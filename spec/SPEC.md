@@ -13,11 +13,12 @@ This specification defines the target deployment and review workflow. The **web 
 | Git | Bare fetch, verify the head, stream an archive per check | Verify both Git object formats. No submodules or Git LFS objects. |
 | Storage | RocksDB queue, settings and results; expiring reports on disk | No expiration of RocksDB history. No automatic cleanup of legacy layouts. |
 | Checks | Web starts disposable Docker containers directly | Verify real resource limits, stream separation and cleanup on the VM. |
+| [AI review](AI_REVIEW.md) | Optional advisory review of PR patches in a separate container | Verify provider access and network isolation on the VM. |
 | Security checks | One example Semgrep rule and a passive HTTP smoke check | Not comprehensive SAST or DAST. No application-specific service stack or mock dependencies. |
 
 ## Interfaces and trust boundary
 
-- Deploy from a trusted checkout with `docker compose build` and `docker compose up -d` on a dedicated, single-purpose Linux VM. Use the local rootful Docker Engine and Compose. Deny access to infrastructure, metadata endpoints and unrelated workloads outside the VM. Permit only necessary build and GitHub traffic. Do not store unrelated secrets on the VM.
+- Deploy from a trusted checkout with `docker compose build` and `docker compose up -d` on a dedicated, single-purpose Linux VM. Use the local rootful Docker Engine and Compose. Deny access to infrastructure, metadata endpoints and unrelated workloads outside the VM. Permit only necessary build and GitHub traffic, plus restricted model access for the optional AI container. Do not store unrelated secrets on the VM.
 - Compose runs one persistent service, `web`, with Docker CLI and the host `/var/run/docker.sock`. **Socket access is equivalent to root on the VM**, even for a nonroot process. A compromised web service can control the daemon, read the token and review data, and bypass container restrictions. Checks share the VM kernel. Resource limits do not eliminate escape or denial-of-service risks.
 - Publish only `127.0.0.1:8090` by default. Access the UI through an [SSH tunnel](../README.md#deployment-on-a-dedicated-vm) at `http://127.0.0.1:8090`. SSH is not a check transport. Reject wildcard listeners. Validate `Host` and API `Origin`; neither authenticates users. Restrict access to trusted operators.
 - Development: `clojure -M:web` defaults to `http://127.0.0.1:8080`. Docker checks require Docker CLI, a local daemon and the prebuilt check image. The Dev Container has no Docker endpoint. It supports UI development and diff-only reviews, not Docker checks.
@@ -63,7 +64,8 @@ One background executor handles queued analyses in order. Publication is a separ
 2. Start enabled checks automatically. With all checks disabled, skip Git fetch and prepare built-in diff suggestions from the GitHub patches alone.
 3. Accept only full 40- or 64-character hexadecimal Git IDs. Initialize a temporary bare repository for this job with the matching object format. Fetch `refs/pull/{number}/head` over HTTPS. Compare the fetched commit (`FETCH_HEAD`) with the captured `head.sha`. On mismatch, fail before executing any check. Never check out PR files on the host or in web.
 4. For each enabled check in order, stream `git archive --format=tar <verified-sha>` from that bare repository to a new container on stdin. Use the verified commit, not a moving ref. Do not treat an archive error as a successful check. Store each result. Remove the bare repository in cleanup on success, failure or timeout, including a failed fetch or SHA mismatch. Do not wait for report expiration.
-5. Prepare the preview. A failed or unavailable check does not by itself block publication. The UI warns about unsuccessful checks before confirmation.
+5. For explicitly allowed PR repositories, run [AI review](AI_REVIEW.md) independently of offline checks. Keep its findings separate from suggestions.
+6. Prepare the preview. A failed or unavailable check does not by itself block publication. The UI warns about unsuccessful checks before confirmation.
 
 ## Checks, configuration and storage
 
@@ -146,6 +148,6 @@ Run `clojure -M:test` for regression coverage. Stubbed GitHub writes and contain
 
 ### Not implemented or committed to the MVP
 
-Additional language profiles, full security scanning, [AI review (draft)](AI_REVIEW.md), webhooks, multi-user authentication and automatic removal of database history are not part of the current workflow. Do not treat these as available capabilities.
+Additional language profiles, full security scanning, webhooks, multi-user authentication and automatic removal of database history are not part of the current workflow. Do not treat these as available capabilities.
 
 [Pull request files](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files) · [Review comments](https://docs.github.com/en/rest/pulls/comments#list-review-comments-on-a-pull-request) · [Create a review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)

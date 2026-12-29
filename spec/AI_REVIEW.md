@@ -1,19 +1,19 @@
-# AI review — draft
+# AI review
 
-Proposed extension to the [review workflow](SPEC.md), not implemented. The first version reviews a PR diff in one model request. It does not review whole repositories, execute code, call tools, generate edits or publish comments.
+Optional extension to the [review workflow](SPEC.md). See [deployment instructions](../README.md#optional-ai-review). The first version reviews a PR diff in one model request. It does not review whole repositories, execute code, call tools, generate edits or publish comments.
 
 ## When to run
 
-AI review is off by default. A deployment operator must explicitly allow each repository before its code can leave the VM. A configured key alone does not enable review. Enabling review authorizes sending filenames and patch text (including deleted lines, context and possible secrets) to the configured provider and may incur charges.
+AI review is off by default. A deployment operator must explicitly allow each repository in `AI_REPOS` before its code can leave the VM. A configured key alone does not enable review. Enabling review authorizes sending filenames and patch text (including deleted lines, context and possible secrets) to the configured provider and may incur charges.
 
 For an enabled PR, `web` runs AI review once during analysis, before preparing the preview. Use the GitHub file list already collected for the job. Recheck that the PR is open and both head and base SHAs still match after pagination. On mismatch, fail analysis before sending code. No checkout or Git archive is needed for AI review. Never call the model during preview revalidation or publication.
 
 ## Package and isolation
 
 - Keep the model client, message construction and response parser in a standalone `ai-review/` package. Build `reviewlab-ai:local` with Compose at scale zero. `web` starts one disposable container per attempt with Docker CLI and `--pull=never`. No persistent service or host fallback.
-- Run as nonroot with a read-only root, no capabilities, no new privileges, no host mounts, no Docker socket and no published ports. Use the existing check resource limits and a 120-second wall-clock deadline. Stop and remove the container on every exit path.
-- Unlike offline checks, only this container needs model access. Enforce outbound access to the configured HTTPS endpoint only through deployment network policy. If isolation is unavailable, do not start the agent. Keep ordinary checks on `--network=none`.
-- The operator supplies `AI_BASE_URL` (API root including any `/v1` prefix), `AI_MODEL`, `AI_API_KEY` and a trusted review prompt. Reject blank values and URLs with credentials, query or fragment. Neither PR content nor repository settings can override these values. Read the key from a deployment secret and pass it only in the private stdin envelope, not Docker arguments, container environment or image layers. Never forward GitHub credentials.
+- Run as nonroot with a read-only root, no capabilities, no new privileges, no host mounts, no Docker socket and no published ports. Use the existing check resource limits and the smaller of the job timeout and 120 seconds. Stop and remove the container on every exit path.
+- Unlike offline checks, only this container needs model access. Enforce outbound access to the configured HTTPS endpoint only through deployment network policy. The operator must verify isolation. Web requires the dedicated `reviewlab-ai-egress` network with label `reviewlab.ai.endpoint` matching `AI_BASE_URL` and launches by inspected network ID. Web cannot verify firewall rules. Keep ordinary checks on `--network=none`.
+- The operator supplies `AI_BASE_URL` (API root including any `/v1` prefix), `AI_MODEL`, an `AI_API_KEY` file via `AI_API_KEY_FILE` and a trusted `AI_PROMPT`. Reject blank values and URLs with credentials, query or fragment. Neither PR content nor repository settings can override these values. Read the key from a deployment secret and pass it only in the private stdin envelope, not Docker arguments, container environment or image layers. Never forward GitHub credentials.
 
 ## One request, one result
 
@@ -46,7 +46,7 @@ Require HTTP 200 and a completed text answer (`choices[0].finish_reason` is `sto
 
 - `web` checks exit status and independently validates stdout (64 KiB maximum). Require exactly the fields shown, at most 50 findings, a nonblank message of at most 2,000 characters and an integer line on an addition in the supplied file. Reject the entire result on any violation. Treat messages as untrusted plain text.
 - Record status and normalized findings against the job's head and base. Show them separately from publishable suggestions. Do not change suggestion limits, approval indices or publication payloads. Do not persist the envelope, model transcript or raw streams. Never log the key, prompt, patches or provider error body.
-- Use `disabled`, `skipped` with reason, `passed` (valid result, possibly with findings), `unavailable` (configuration or isolation), `timeout`, `failed` (process or provider error) or `invalid report`. Return only bounded, sanitized error codes on stderr. An unsuccessful AI step warns the operator but does not block the normal preview.
+- Omit `job.ai` when disabled. Otherwise use `skipped` with reason, `passed` (valid result, possibly with findings), `unavailable` (configuration or isolation), `timeout`, `failed` (process or provider error) or `invalid report`. Return only bounded, sanitized error codes on stderr. An unsuccessful AI step warns the operator but does not block the normal preview.
 
 ## Acceptance checks
 
