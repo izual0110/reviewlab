@@ -1,7 +1,8 @@
 (ns reviewer
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
-            [clojure.tools.logging :as log])
+            [clojure.tools.logging :as log]
+            [review-contract :as contract])
   (:import [java.net URI URLEncoder]
            [java.nio ByteBuffer]
            [java.util Base64 HexFormat]
@@ -15,17 +16,7 @@
              (not (str/includes? line "```")))
     (str/replace-first line ";;" ";; ")))
 
-(defn added-lines [patch]
-  (loop [[row & rows] (str/split-lines patch), line 0, remaining 0, result []]
-    (if-not row
-      result
-      (let [[_ start size] (re-find #"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@" row)]
-        (cond
-          start (recur rows (parse-long start) (parse-long (or size "1")) result)
-          (zero? remaining) (recur rows line 0 result)
-          (str/starts-with? row "+") (recur rows (inc line) (dec remaining) (conj result [line (subs row 1)]))
-          (str/starts-with? row " ") (recur rows (inc line) (dec remaining) result)
-          :else (recur rows line remaining result))))))
+(def added-lines contract/added-lines)
 
 (defn- unused-bindings [checks]
   (set (for [check checks :when (= "lint" (:name check))

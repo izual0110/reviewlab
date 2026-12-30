@@ -1,6 +1,7 @@
 (ns reviewer-test
   (:require [clojure.data.json :as json]
             [clojure.test :refer [deftest is run-tests successful?]]
+            [agent-test]
             [config-test]
             [web-test]
             [runner-test]
@@ -238,7 +239,7 @@
                   (catch clojure.lang.ExceptionInfo e (::reviewer/reason (ex-data e)))))))))
 
 (defn -main []
-  (let [result (run-tests 'reviewer-test 'config-test 'web-test 'runner-test 'jobs-test)]
+  (let [result (run-tests 'agent-test 'reviewer-test 'config-test 'web-test 'runner-test 'jobs-test)]
     (shutdown-agents)
     (when-not (successful? result) (System/exit 1))))
 (ns reviewer-test)

@@ -103,6 +103,18 @@ fi
 rm -r /tmp/input /tmp/report /tmp/sample
 EOF
 
+FROM clojure AS ai-deps
+WORKDIR /agent
+COPY ai-review/deps.edn ./
+RUN clojure -Spath > classpath && mkdir lib && tr ':' '\n' < classpath | grep '\.jar$' | xargs cp -t lib
+
+FROM eclipse-temurin:27-jre AS ai-review
+WORKDIR /agent
+COPY --from=ai-deps /agent/lib/ lib/
+COPY ai-review/agent.clj src/review_contract.clj ./
+USER 65534:65534
+ENTRYPOINT ["java", "-Djdk.httpclient.disableRetryConnect=true", "-cp", ".:lib/*", "clojure.main", "-m", "agent"]
+
 FROM clojure AS build
 WORKDIR /build
 COPY deps.edn build.clj ./

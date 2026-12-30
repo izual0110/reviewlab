@@ -1,6 +1,8 @@
 services:
   ai-review:
-    build: ./ai-review
+    build:
+      context: .
+      target: ai-review
     image: reviewlab-ai:local
     pull_policy: never
     scale: 0

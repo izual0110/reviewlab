@@ -5,6 +5,7 @@
             [config :as config]
             [clojure.data.json :as json]
             [reports :as reports]
+            [review-contract :as contract]
             [jobs :as jobs]
             [reviewer :as reviewer]
             [runner :as runner])
@@ -195,7 +196,7 @@
             (is (= 2 @calls))))))))
 
 (deftest ai-report-validation
-  (let [parse #(#'ai/report [{:path "a.clj" :patch "@@ -1 +1,2 @@\n context\n+code"}] %)
+  (let [parse #(contract/report [{:path "a.clj" :patch "@@ -1 +1,2 @@\n context\n+code"}] %)
         finding {:path "a.clj" :line 2 :message "Problem"}]
     (is (= {:status "passed" :findings []} (parse "{\"findings\":[]}")))
     (doseq [text (concat ["{" "{\"findings\":[]} extra"]

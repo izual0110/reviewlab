@@ -1,6 +1,10 @@
 **
 !deps.edn
 !build.clj
+!ai-review/
+ai-review/**
+!ai-review/agent.clj
+!ai-review/deps.edn
 !src/
 src/**
 !src/*.clj

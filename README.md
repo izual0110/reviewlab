@@ -73,7 +73,7 @@ Off by default. Each eligible PR analysis sends Clojure patches, including conte
    docker compose -f compose.yaml -f compose.ai.yaml up -d
    ```
 
-Queue a PR and inspect **AI review**. Findings are advisory and never published. To disable AI, recreate web with the base Compose file only. Run client tests with `python3 -B -m unittest discover -s ai-review` (Python 3.11+).
+Queue a PR and inspect **AI review**. Findings are advisory and never published. To disable AI, recreate web with the base Compose file only. The agent runs Clojure on JRE 27. `clojure -M:test` includes its tests and requires no provider key.
 
 ## Local development
 
